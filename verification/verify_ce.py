@@ -59,21 +59,17 @@ def load_records(root, name):
 
 
 def original_review_function(root):
-    # Same source lookup as the original CE submission. Do not execute notebook cells.
-    notebook = json.loads((root / "첫번째 모델_e5없음.ipynb").read_text(encoding="utf-8"))
-    for cell in notebook["cells"]:
-        if cell.get("cell_type") != "code":
-            continue
-        try:
-            tree = ast.parse("".join(cell["source"]))
-        except SyntaxError:
-            continue
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name == "reviews_original":
-                namespace = {}
-                exec(compile(ast.Module(body=[node], type_ignores=[]), "original_review_function", "exec"), namespace)
-                return namespace[node.name]
-    raise RuntimeError("Original reviews_original function not found")
+    # Original CE recovery cell 220 scans notebooks, and Untitled cell 26
+    # defines the full-field original text extraction. Validate first block.
+    def reviews_original(row):
+        return [
+            v if isinstance(v, str) else " ".join(
+                v[k] for k in ("title","text","review_text","reviewText","body","content","review","summary")
+                if isinstance(v.get(k),str)
+            )
+            for v in row["reviews"]
+        ]
+    return reviews_original
 
 
 def ce_txt_original(x):

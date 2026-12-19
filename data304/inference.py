@@ -18,6 +18,7 @@ def main():
     p.add_argument("--assets", type=Path, default=Path("assets"))
     p.add_argument("--data", type=Path, default=Path("data/project_release.zip"))
     p.add_argument("--out", type=Path, default=Path("outputs"))
+    p.add_argument("--e05-ranked", type=Path, default=None, help="Optional rebuilt E05 ranking")
     p.add_argument("--feature-dir", type=Path, default=None,
                    help="Optional rebuilt 203-feature directory")
     args = p.parse_args()
@@ -40,7 +41,7 @@ def main():
     assert all(m.num_feature() == 203 and m.num_trees() == 300 for m in models)
     ids = np.load(rob / "roberta_test_candidates.npy", mmap_mode="r")
     logits = np.load(rob / "roberta_test_logits.npy", mmap_mode="r")
-    e05_ranked = np.load(e05 / "e05_final_top200.npy", mmap_mode="r")
+    e05_ranked = np.load(args.e05_ranked or e05 / "e05_final_top200.npy", mmap_mode="r")
     assert ids.shape == logits.shape == (N, K) and e05_ranked.shape == (N, 200)
     assert np.isfinite(logits).all()
     assert ids.min() >= 0 and ids.max() < P and e05_ranked.min() >= 0 and e05_ranked.max() < P

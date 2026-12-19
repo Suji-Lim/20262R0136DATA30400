@@ -1,0 +1,4 @@
+-r requirements-training.txt
+scipy==1.15.2
+joblib==1.5.3
+# Use the existing CUDA-enabled PyTorch 2.10.0+cu128 environment for upstream similarity computation.

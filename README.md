@@ -99,6 +99,33 @@ bash run.sh --assets /home/ec2-user/SageMaker \
 
 Requires the larger original V4 batches, V4 hybrid candidate-ID array and BERT logits in addition to the standard inference assets. This optional route is not included in the minimal archive and must be checked against the saved feature cache/output before claiming exact reproduction. The original E05 and V9 feature preparation differ in their handling of review dictionaries; the V9 route here preserves the original text-only variant.
 
+### Optional earlier-stage replay (original AWS files)
+
+The first-model notebook provides the sparse index, seven retrieval score channels, 73 retrieval features and eight category features. The later notebook adds 25 E5 retrieval features. The V4 model uses the first 96 of the 106 columns, and its hybrid ranking combines the ranker score and feature 105 with equal weights after normalization.
+
+For a **32-query smoke test** from saved product/query embeddings and category probabilities, using the original CUDA environment:
+
+```bash
+python -m pip install -r requirements-upstream.txt
+PYTHONHASHSEED=42 python -m data304.rebuild_v4 \
+  --assets /home/ec2-user/SageMaker \
+  --data /home/ec2-user/SageMaker/project_release.zip \
+  --out ./v4_smoke --max-batches 1
+```
+
+The full optional V4 run needs `--max-batches 621` and several GB of extra disk; do not perform it unnecessarily on a near-full AWS volume. It is not needed for cached CSV reproduction. V4 requires the original B/D/BH/DH/L02 and E5 query/product embeddings, CAT01 classifier and CAT02/test category probability arrays, original training split, and V4_02 checkpoint. The script compares its candidate order with the original when available. It must not reuse cached CE logits if candidate order differs.
+
+The original E05 rank can also be rebuilt from existing V4 feature batches and matching cached BERT logits:
+
+```bash
+PYTHONHASHSEED=42 python -m data304.rebuild_e05 \
+  --assets /home/ec2-user/SageMaker \
+  --data /home/ec2-user/SageMaker/project_release.zip \
+  --out ./rebuilt_e05
+```
+
+After these optional paths achieve exact parity, `run.sh` accepts `--e05-ranked ./rebuilt_e05/e05_final_top200.npy` and/or `--feature-dir ./rebuilt_features`. The minimal downloadable archive does not include all early-stage artifacts; it is for the default checkpoint-level inference route. GPU CE verification remains optional, not part of the minimal run.
+
 ## Creating the external asset archive (author only)
 
 On the original SageMaker instance, run:
@@ -118,15 +145,18 @@ This writes `/home/ec2-user/SageMaker/DATA304_V9_replay_assets.zip`. It does not
 | `data304/ranking.py` | Stable sorting, row z-score, weighted RRF and fold ensemble |
 | `data304/io.py` | Data loading, artifact hashes and random seeds |
 | `data304/features.py` | Original V5, V6 and V7 feature generation functions |
+| `data304/retrieval.py` | Original sparse/dense/category and E5 retrieval functions |
+| `data304/rebuild_v4.py` | Optional V4 feature and hybrid ranking replay from embedding caches |
+| `data304/rebuild_e05.py` | Optional E05 ranking replay from V4 batches and BERT scores |
 | `data304/rebuild_features.py` | Optional full 203-column recomputation from earlier cached features and logits |
 | `training/train_v9.py` | Original V9 grouped OOF LambdaRank model training |
 | `verification/verify_v9.py` | Original independent comparison against saved AWS references |
-| `verification/verify_ce.py` | Optional raw-text BERT/RoBERTa checkpoint parity diagnostic |
+| `verification/verify_ce.py` | Optional raw-text BERT/RoBERTa checkpoint parity diagnostic (not yet executed against original AWS data) |
 | `export_assets.py` | Author-side artifact packaging and integrity inventory |
 | `source_reference/` | Selected source-only notebook cells for upstream provenance; not standalone scripts |
 | `tests/` | Synthetic feature/ranking tests |
 
-The upstream notebooks used additional training/inference caches and recovery steps. In particular, the original upstream source notebook `첫번째 모델_e5없음.ipynb` was not available in the source bundle used to organize this release. Consequently the included source excerpts are not yet a self-contained raw-data-to-CSV or retraining pipeline. No claim of end-to-end raw-data reproduction is made. The default cached inference entry point does not depend on that notebook.
+The original first-model notebook was recovered and is included with outputs removed (`source_reference/first_model_clean.ipynb`). The original upstream sparse/dense/category retrieval definitions are now also extracted into `data304/retrieval.py`. The optional V4 and E05 rebuild scripts can reuse earlier saved embeddings, category probabilities, candidate features, and CE scores. They have been syntax-checked but have not yet been executed against the original AWS caches. Neural encoder embedding regeneration and full neural training remain documented by historical source code rather than fully integrated into the default executable path. No claim of raw-data end-to-end exact reproduction is made. The default cached inference route does not depend on notebook execution.
 
 Run local synthetic checks with:
 

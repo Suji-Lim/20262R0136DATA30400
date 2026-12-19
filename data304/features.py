@@ -619,8 +619,8 @@ def make_v7_features(X_base, b, r):
 
     return X, names
 
-def prepare_attributes(cat, test_queries):
-    """Use original cell 245 test text preprocessing (not E05's older variant)."""
+def prepare_attributes(cat, test_queries, review_mode="text_only"):
+    """Original cell 245 (V9) or cell 222 (E05) review preprocessing."""
     from tqdm.auto import tqdm
     global v5_product_attrs, v5_field_attrs, v5_idf, v5_default_idf, v5_query_attrs, v5_individual_attrs
     v5_product_fields = {key: [str(row.get(key) or "") for row in cat] for key in V5_FIELDS}
@@ -709,11 +709,12 @@ def prepare_attributes(cat, test_queries):
 
         reviews = row["reviews"]
 
-        group = [
-            r["text"] if isinstance(r, dict)
-            else r
-            for r in reviews
-        ]
+        if review_mode == "e05_raw_str":
+            group = [str(r or "") for r in reviews]
+        elif review_mode == "text_only":
+            group = [r["text"] if isinstance(r, dict) else r for r in reviews]
+        else:
+            raise ValueError(review_mode)
 
         assert len(group) == 5
         assert all(

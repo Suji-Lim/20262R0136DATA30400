@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--v4-dir", type=Path, default=None)
     a = parser.parse_args()
     seed_everything()
     root, out = a.assets.resolve(), a.out.resolve()
@@ -28,7 +29,7 @@ def main():
     r_logits = np.load(rob/"roberta_test_logits.npy")
     assert ids.shape == b_logits.shape == r_logits.shape == (19858,100)
     assert np.array_equal(ids, np.load(e05/"v4_hybrid_ids.npy")[:,:100])
-    paths = sorted((e05/"v4_batches").glob("batch_*.npz"))
+    paths = sorted((a.v4_dir or e05/"v4_batches").glob("batch_*.npz"))
     assert len(paths) == 621
     cat = load_records(a.data, "catalog.json")
     queries = load_records(a.data, "test_queries.json")
