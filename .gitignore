@@ -221,3 +221,30 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project datasets
+project_release.zip
+data/
+catalog.json
+train_gold.json
+test_queries.json
+
+# Model weights and intermediate caches
+*.pt
+*.pth
+*.safetensors
+*.joblib
+*.npy
+*.npz
+*.zip
+
+# Private experiment outputs
+DATA304_*_private/
+DATA304_*_submission/
+DATA304_final_report_evidence_v1/
+PRIVATE_*
+*_final.csv
+
+# Credentials
+.env
+.env.*
