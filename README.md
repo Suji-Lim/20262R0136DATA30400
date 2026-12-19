@@ -1,121 +1,372 @@
 # DATA304 — Review-to-Product Retrieval
 
-Final implementation: V9_02 (three grouped LightGBM LambdaRank fold models), fused with the E05 + RoBERTa ranking.
+## 1. Project Overview
 
-## Reproduce the final CSV
+This project addresses review-to-product retrieval, where a group of five customer reviews is used to identify the corresponding product from a catalog of 50,000 products.
 
-This release uses saved intermediate retrieval features/rankings and trained models. It **computes the final predictions**, rather than loading a saved V9 prediction file. This is checkpoint-level reproducibility; it does not retrain neural encoders or regenerate all upstream retrieval features from the raw dataset. The course instructions permit separately distributed intermediate files and trained models.
+The final system combines sparse retrieval, dense retrieval, category prediction, cross-encoder reranking, learning-to-rank, and weighted reciprocal rank fusion (RRF).
 
-### 1. Environment
+| Item | Description |
+|---|---|
+| Final model | V9_02 + E05 + RoBERTa |
+| Evaluation metric | Recall@10 |
+| Kaggle public Recall@10 | 0.72474 |
+| Product catalog | 50,000 products |
+| Labeled training queries | 20,000 |
+| Test queries | 19,858 |
+| Final feature dimension | 203 |
+| Random seed | 42 |
+| Reproduction release | V3 |
 
-The original run used Python 3.10.20, NumPy 2.2.6, pandas 2.3.3, LightGBM 4.6.0 and four prediction threads. The cached prediction path runs on CPU. Use an existing Python 3.10 environment or create a virtual environment.
+## 2. Reproduce the Final Submission
+
+The default V3 replay pipeline reconstructs the E05 ranking from saved intermediate scores, recomputes RoBERTa rank fusion, performs inference using three trained V9 LightGBM models, and generates the final submission CSV.
+
+The original final submission CSV, final V9 prediction arrays, and precomputed E05 final ranking are not required as inference inputs.
+
+This is intermediate-artifact and checkpoint-level reproducibility, rather than complete end-to-end retraining from raw data.
+
+### 2.1. Environment
+
+The original experimental environment used:
+
+- Python 3.10.20
+- NumPy 2.2.6
+- pandas 2.3.3
+- LightGBM 4.6.0
+- Four LightGBM prediction threads
+- Random seed 42
+
+Install the inference dependencies:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-### 2. Input data and intermediate assets
+The default V3 replay runs on CPU and does not require a GPU.
 
-Obtain the provided `project_release.zip` from the course (not a third-party copy). Put it in `data/project_release.zip`. Do not upload the raw course data or review text to GitHub.
+### 2.2. Dataset Preparation
 
-Download the external archive containing the intermediate feature caches and checkpoints:
+Obtain `project_release.zip` from the original course distribution.
 
-**ASSET DOWNLOAD LINK: [Download DATA304_V9_replay_assets.zip](https://drive.google.com/file/d/1vvf2-TuF1EAevMRyu2o5g9H0hwQlA-pc/view?usp=drive_link)**
-
-Extract the archive into `assets/`, retaining the paths inside it:
+Create the following directories:
 
 ```bash
-mkdir -p assets data
-unzip DATA304_V9_replay_assets.zip -d assets
+mkdir -p data assets
 ```
 
-The archive must contain:
-- Three trained `V9_02_fold*.txt` LightGBM models and `best_config.json`.
-- 621 batches of 203-column intermediate features, candidate row indices, and offsets identifying their query ranges.
-- E05 intermediate top-200 rankings.
-- RoBERTa top-100 candidate IDs and cached logits.
-- A SHA-256 manifest for archive contents and the course data ZIP.
+Place the course dataset at:
 
-The original final CSV and final V9 ranked prediction arrays are deliberately **not** included or consumed by the inference runner.
+```text
+data/project_release.zip
+```
 
-### 3. Run
+The original course dataset and raw review text are not distributed through this repository.
+
+### 2.3. Download Intermediate Assets
+
+**Asset download: [DATA304_V3_replay_assets.zip](https://drive.google.com/file/d/1vvf2-TuF1EAevMRyu2o5g9H0hwQlA-pc/view?usp=drive_link)**
+
+Archive information:
+
+| Property | Value |
+|---|---|
+| Filename | DATA304_V3_replay_assets.zip |
+| Compressed size | 947.52 MiB |
+| Archive files | 637 |
+| Manifest entries | 636 |
+
+Expected archive SHA-256:
+
+```text
+38a1cd8377291e4f896b8c683f3d1c9c5ec1c27b1cd57d28136998fcba615eef
+```
+
+Extract the archive:
 
 ```bash
-bash run.sh
+unzip DATA304_V3_replay_assets.zip -d assets
 ```
 
-The script creates `outputs/2024320318_final.csv`, top-10 and top-200 arrays, standalone top-100 rankings, and a reproducibility summary. It checks the final CSV SHA-256 against the value recorded during the original V9 independent replay. A different SHA-256 is reported as an error, not a successful reproduction.
+The archive contains:
 
-To use existing SageMaker artifacts directly without creating or unpacking a second cache copy:
+- Three trained V9_02 LightGBM fold models.
+- The selected V9 model configuration.
+- 621 batches of cached 203-dimensional candidate features.
+- RoBERTa candidate IDs and intermediate logits.
+- Intermediate E05 candidate IDs, hybrid scores, BERT cross-encoder logits, and V6 ensemble scores.
+- Saved training features and related artifacts for optional V9 training.
+- SHA-256 manifests for integrity verification.
+
+The archive excludes the original course dataset files, original final submission CSV, final V9 ranking arrays, and E05 final top-200 ranking.
+
+Course-derived intermediate artifacts should only be accessed by authorized course participants.
+
+### 2.4. Run the V3 Replay Pipeline
+
+From the repository root, execute:
 
 ```bash
-bash run.sh --assets /home/ec2-user/SageMaker \
-  --data /home/ec2-user/SageMaker/project_release.zip \
-  --out ./outputs
+python replay_v3.py \
+  --input-dir assets/e05_inputs \
+  --work-dir replay_work \
+  --verify-csv outputs/2024320318_final.csv \
+  -- \
+  --assets assets \
+  --data data/project_release.zip \
+  --out outputs
 ```
 
-Expected CSV structure: 19,858 test rows, one query ID and ten distinct item IDs per row, original test query order.
+Use new output paths when repeating the experiment. The replay wrapper intentionally prevents overwriting an existing reconstructed E05 ranking or reference output CSV.
 
-Expected SHA-256:
+The pipeline performs the following operations:
 
+1. Reconstruct the E05 top-200 ranking from saved intermediate scores.
+2. Verify the course dataset and distributed intermediate artifacts.
+3. Recompute weighted RRF with RoBERTa candidate rankings.
+4. Perform prediction using the three trained V9_02 LightGBM fold models.
+5. Normalize and aggregate fold predictions.
+6. Fuse the V9 ranking with the RoBERTa-augmented E05 ranking.
+7. Generate the final submission CSV.
+8. Verify the final CSV against the expected SHA-256 hash.
+
+### 2.5. Expected Outputs
+
+```text
+replay_work/
+    e05_rebuilt_top200.npy
+
+outputs/
+    2024320318_final.csv
+    top10.npy
+    top200.npy
+    standalone_top100.npy
+    verification_summary.json
 ```
+
+The final CSV contains 19,858 rows and 11 columns: one query ID followed by ten distinct product IDs.
+
+Expected final CSV SHA-256:
+
+```text
 6b276c5e20563bd68a781cb719e83a64b4857d5738e5ce5558684ac7f0e2740f
 ```
 
-The previous independent V9 replay matched every query's top-10, top-200 and standalone top-100 order, and reproduced the original CSV byte for byte in 6.81 minutes. The refactored runner must also be tested on the original assets before submission.
+Expected reconstructed E05 ranking SHA-256:
 
-## Method
+```text
+3c378587e50298acb6a3e477544636dec8fbf25b9deeab95a43117dee915b9cf
+```
 
-1. Sparse and dense retrieval produce a candidate pool from the course catalog. Lexical, dense, category and agreement features are used in the V4 retrieval ranker (106 columns).
-2. The V6/E05 reranker adds 50 review/product attribute features and 15 BERT cross-encoder features. Three V6 models are score-normalized and ensembled; the result is fused with the prior CE reranking.
-3. RoBERTa scores the fixed top-100 candidates. Its ranking receives weight 0.15 in weighted RRF with the E05 ranking (constant 60).
-4. V9 adds 32 RoBERTa/agreement features for 203 columns total. Three V9_02 fold models predict candidate scores. Their query-wise z-scores are averaged.
-5. Weighted RRF combines the RoBERTa-augmented base ranking (0.70) and V9 ranking (0.30), constant 30. The ten highest ranked distinct products form the CSV.
+A hash mismatch is treated as a verification failure.
 
-Stable sorting and original catalog/query order are retained. Seed 42 is set for Python and NumPy and for PyTorch when available (the CPU ranker does not use PyTorch).
+## 3. Reproducibility Verification
 
-## Optional training and feature rebuilding
+The final V3 release was tested in a newly created temporary working environment using a freshly extracted asset archive.
 
-### V9 LambdaRank training
+The replay was executed without GPU inference or model retraining.
+
+| Verification item | Result |
+|---|---|
+| Archive SHA-256 verification | PASS |
+| Original dataset SHA-256 verification | PASS |
+| Artifact manifest coverage | 636/636 |
+| Artifact integrity verification | PASS |
+| E05 ranking reconstruction | Byte-exact |
+| Test query coverage | 19,858/19,858 |
+| Unique query IDs | PASS |
+| Ten distinct products per query | PASS |
+| Final CSV SHA-256 verification | PASS |
+| Final CSV reproduction | Byte-exact |
+| GPU requirement | None |
+| Random seed | 42 |
+
+The fresh-archive V3 wrapper completed in approximately 26.56 seconds in the original AWS environment. Total verification time, including preparation and integrity checks, was approximately 39.50 seconds.
+
+A subsequent replay of the downloaded repository and asset package also reproduced the final submission CSV exactly.
+
+Execution time may vary depending on the hardware and storage environment.
+
+## 4. Retrieval and Ranking Method
+
+### 4.1. Sparse Retrieval
+
+Sparse retrieval provides lexical matching between customer reviews and product metadata.
+
+The experiments include BM25 and TF-IDF variants, with field weighting and term-frequency transformations.
+
+Product metadata fields include:
+
+- Product title
+- Store
+- Product features
+- Product description
+
+### 4.2. Dense Retrieval
+
+Dense retrieval uses pretrained language encoders and task-specific fine-tuning on the provided training data.
+
+The experiments include BERT, DistilBERT, and E5-based retrieval, contrastive learning, hard-negative training, and extended query token budgets.
+
+Sparse and dense retrieval channels are combined to improve candidate coverage.
+
+### 4.3. Category Prediction and V4 Learning-to-Rank
+
+Category prediction provides additional information about the compatibility between reviews and candidate products.
+
+The V4 retrieval stage combines lexical, dense, category, and retrieval-agreement features.
+
+A total of 106 candidate features are constructed, with the selected V4 ranker using the first 96 columns.
+
+### 4.4. V6 and E05 Reranking
+
+The V6 stage extends the 106 retrieval features with:
+
+- 50 review/product attribute matching features.
+- 15 BERT cross-encoder features.
+
+The resulting feature representation contains 171 columns.
+
+Three trained V6 models are combined through query-wise score normalization and ensemble averaging.
+
+The prior reranking stage combines hybrid retrieval scores and BERT cross-encoder scores using weights of 0.75 and 0.25, respectively, with min-max normalization over the selected top-75 candidates.
+
+The prior ranking and V6 ensemble ranking are combined using weighted RRF with equal weights and a constant of 30.
+
+The default V3 replay reconstructs this E05 ranking from saved intermediate scores.
+
+### 4.5. RoBERTa Cross-Encoder
+
+A RoBERTa cross-encoder provides complementary relevance scores for the fixed top-100 candidate products.
+
+Its ranking is combined with E05 using weighted RRF:
+
+- E05 weight: 0.85
+- RoBERTa weight: 0.15
+- RRF constant: 60
+
+### 4.6. Final V9 Learning-to-Rank
+
+The V9 stage extends the 171-dimensional representation with 32 RoBERTa and cross-encoder agreement features, producing 203 features.
+
+The selected V9_02 configuration uses three grouped LightGBM LambdaRank fold models.
+
+| Hyperparameter | Value |
+|---|---|
+| Objective | LambdaRank |
+| Number of trees | 300 |
+| Learning rate | 0.05 |
+| Number of leaves | 15 |
+| Maximum depth | 4 |
+| Minimum child samples | 120 |
+| L1 regularization | 0.5 |
+| L2 regularization | 3.0 |
+| Feature fraction | 0.8 |
+| Bagging fraction | 0.8 |
+| Bagging frequency | 1 |
+| LambdaRank truncation level | 13 |
+| Random seed | 42 |
+
+The predictions from the three fold models are normalized independently for each query and averaged.
+
+The final ranking combines the RoBERTa-augmented E05 ranking and V9 ranking using weighted RRF:
+
+- Base ranking weight: 0.70
+- V9 ranking weight: 0.30
+- RRF constant: 30
+
+The ten highest-ranked distinct products are selected for each test query.
+
+## 5. Experimental Results
+
+Selected Kaggle public leaderboard results:
+
+| Experiment | Recall@10 |
+|---|---:|
+| BM25 baseline | 0.46016 |
+| Contrastively fine-tuned BERT | 0.43811 |
+| Hard-negative BERT | 0.41665 |
+| Earlier hybrid retrieval and reranking system | 0.68335 |
+| E05 ensemble | 0.71799 |
+| E05 + RoBERTa | 0.72424 |
+| V7 ensemble | 0.72263 |
+| V8 ensemble | 0.72303 |
+| Final V9 ensemble | **0.72474** |
+
+The reported scores are public leaderboard results, not private leaderboard results.
+
+The final model was selected using development experiments and grouped out-of-fold evaluation. Repeated use of the development split should be considered when interpreting validation performance.
+
+## 6. Optional Training and Feature Reconstruction
+
+### 6.1. V9 LambdaRank Training
+
+Install the additional training dependencies:
 
 ```bash
 python -m pip install -r requirements-training.txt
-PYTHONHASHSEED=42 python training/train_v9.py --assets assets --out training_outputs
 ```
 
-Requires the original V7 203-feature training/validation array, candidate IDs, targets, and V6 labels; include these when exporting assets with `--include-training`. The script preserves the original cell 246 four-configuration OOF selection, product-grouped three-fold split, and holdout evaluation. It writes new models separately, leaving the submission checkpoints unchanged. Retraining is not needed for the default inference replay.
+Run:
 
-### Rebuild the 203 input feature columns
+```bash
+PYTHONHASHSEED=42 python training/train_v9.py \
+  --assets assets \
+  --out training_outputs
+```
+
+This script uses saved training and validation features, candidate IDs, targets, and labels.
+
+It implements the original four-configuration V9 grouped three-fold OOF training and model selection procedure.
+
+New models are written separately without overwriting the original submission checkpoints.
+
+Retraining is not required for the default V3 inference replay.
+
+### 6.2. Reconstruct the 203 Input Features
+
+The feature reconstruction module is available for experiments using the larger original upstream artifact collection.
 
 ```bash
 PYTHONHASHSEED=42 python -m data304.rebuild_features \
   --assets /home/ec2-user/SageMaker \
   --data /home/ec2-user/SageMaker/project_release.zip \
   --out ./rebuilt_features
-bash run.sh --assets /home/ec2-user/SageMaker \
-  --data /home/ec2-user/SageMaker/project_release.zip \
-  --feature-dir ./rebuilt_features --out ./rebuilt_outputs
 ```
 
-Requires the larger original V4 batches, V4 hybrid candidate-ID array and BERT logits in addition to the standard inference assets. This optional route is not included in the minimal archive and must be checked against the saved feature cache/output before claiming exact reproduction. The original E05 and V9 feature preparation differ in their handling of review dictionaries; the V9 route here preserves the original text-only variant.
+This route requires the original V4 feature batches, candidate arrays, and BERT and RoBERTa logits.
 
-### Optional earlier-stage replay (original AWS files)
+A sample reconstruction covering 82 queries and 8,200 candidate pairs reproduced the saved 171-dimensional and 203-dimensional features exactly.
 
-The first-model notebook provides the sparse index, seven retrieval score channels, 73 retrieval features and eight category features. The later notebook adds 25 E5 retrieval features. The V4 model uses the first 96 of the 106 columns, and its hybrid ranking combines the ranker score and feature 105 with equal weights after normalization.
+This sample-level result does not establish full-test feature reconstruction parity.
 
-For a **32-query smoke test** from saved product/query embeddings and category probabilities, using the original CUDA environment:
+### 6.3. Optional V4 Reconstruction
+
+The original retrieval functions and selected notebook source are included for upstream provenance.
+
+Install additional dependencies:
 
 ```bash
 python -m pip install -r requirements-upstream.txt
+```
+
+A 32-query V4 reconstruction can be attempted using the original embedding caches and category probabilities:
+
+```bash
 PYTHONHASHSEED=42 python -m data304.rebuild_v4 \
   --assets /home/ec2-user/SageMaker \
   --data /home/ec2-user/SageMaker/project_release.zip \
-  --out ./v4_smoke --max-batches 1
+  --out ./v4_smoke \
+  --max-batches 1
 ```
 
-The full optional V4 run needs `--max-batches 621` and several GB of extra disk; do not perform it unnecessarily on a near-full AWS volume. It is not needed for cached CSV reproduction. V4 requires the original B/D/BH/DH/L02 and E5 query/product embeddings, CAT01 classifier and CAT02/test category probability arrays, original training split, and V4_02 checkpoint. The script compares its candidate order with the original when available. It must not reuse cached CE logits if candidate order differs.
+This optional route requires additional upstream artifacts that are not included in the default V3 archive.
 
-The original E05 rank can also be rebuilt from existing V4 feature batches and matching cached BERT logits:
+Candidate alignment must be verified before reusing cached cross-encoder logits.
+
+### 6.4. Optional V6/E05 Checkpoint Reconstruction
+
+The upstream E05 reconstruction module is retained:
 
 ```bash
 PYTHONHASHSEED=42 python -m data304.rebuild_e05 \
@@ -124,42 +375,65 @@ PYTHONHASHSEED=42 python -m data304.rebuild_e05 \
   --out ./rebuilt_e05
 ```
 
-After these optional paths achieve exact parity, `run.sh` accepts `--e05-ranked ./rebuilt_e05/e05_final_top200.npy` and/or `--feature-dir ./rebuilt_features`. The minimal downloadable archive does not include all early-stage artifacts; it is for the default checkpoint-level inference route. GPU CE verification remains optional, not part of the minimal run.
+During diagnostic testing, the reconstructed feature inputs matched the available reference features, but the historical V6 ensemble scores were not reproduced exactly from the available checkpoints.
 
-## Creating the external asset archive (author only)
+Therefore, this optional checkpoint reconstruction is not claimed to be byte-exact.
 
-On the original SageMaker instance, run:
+The default V3 replay instead uses the saved V6 intermediate ensemble scores and independently reconstructs the E05 final ranking.
 
-```bash
-python export_assets.py --root /home/ec2-user/SageMaker --include-training
-```
-
-This writes `/home/ec2-user/SageMaker/DATA304_V9_replay_assets.zip`. It does not copy the original dataset, report case studies, reference final CSV, final predictions, or credentials. Ensure enough free disk, download it, and provide an access link usable by the course graders. Keep course-derived files restricted to authorized course participants.
-
-## Code organization and scope
+## 7. Repository Structure
 
 | Path | Purpose |
 |---|---|
-| `run.sh` | Default reproducible cached inference entry point |
-| `data304/inference.py` | Load intermediate features and models, generate and hash the final CSV |
-| `data304/ranking.py` | Stable sorting, row z-score, weighted RRF and fold ensemble |
-| `data304/io.py` | Data loading, artifact hashes and random seeds |
-| `data304/features.py` | Original V5, V6 and V7 feature generation functions |
-| `data304/retrieval.py` | Original sparse/dense/category and E5 retrieval functions |
-| `data304/rebuild_v4.py` | Optional V4 feature and hybrid ranking replay from embedding caches |
-| `data304/rebuild_e05.py` | Optional E05 ranking replay from V4 batches and BERT scores |
-| `data304/rebuild_features.py` | Optional full 203-column recomputation from earlier cached features and logits |
-| `training/train_v9.py` | Original V9 grouped OOF LambdaRank model training |
-| `verification/verify_v9.py` | Original independent comparison against saved AWS references |
-| `verification/verify_ce.py` | Optional raw-text BERT/RoBERTa checkpoint parity diagnostic (not yet executed against original AWS data) |
-| `export_assets.py` | Author-side artifact packaging and integrity inventory |
-| `source_reference/` | Selected source-only notebook cells for upstream provenance; not standalone scripts |
-| `tests/` | Synthetic feature/ranking tests |
+| `replay_v3.py` | Default V3 reproduction wrapper |
+| `data304/replay_e05.py` | Reconstruct E05 ranking from intermediate scores |
+| `data304/inference.py` | Final V9 checkpoint inference and CSV generation |
+| `data304/ranking.py` | Stable ranking, normalization, fold ensemble, and RRF |
+| `data304/io.py` | Dataset loading, random seeds, and artifact integrity verification |
+| `data304/features.py` | V5, V6, and V7 feature generation |
+| `data304/retrieval.py` | Sparse, dense, category, and E5 retrieval functions |
+| `data304/rebuild_v4.py` | Optional upstream V4 reconstruction |
+| `data304/rebuild_e05.py` | Optional upstream E05 checkpoint reconstruction |
+| `data304/rebuild_features.py` | Optional 203-dimensional feature reconstruction |
+| `training/train_v9.py` | V9 grouped OOF LambdaRank training |
+| `verification/` | Reproducibility and checkpoint verification utilities |
+| `DATA304_verify_v9.py` | Original independent V9 verification |
+| `export_assets_v3.py` | V3 artifact packaging and integrity verification |
+| `export_assets.py` | Earlier artifact packaging utility |
+| `run.sh` | Lower-level cached inference entry point |
+| `source_reference/` | Selected original notebook source for provenance |
+| `tests/` | Synthetic feature and ranking tests |
+| `docs/` | Additional documentation |
 
-The original first-model notebook was recovered and is included with outputs removed (`source_reference/first_model_clean.ipynb`). The original upstream sparse/dense/category retrieval definitions are now also extracted into `data304/retrieval.py`. The optional V4 and E05 rebuild scripts can reuse earlier saved embeddings, category probabilities, candidate features, and CE scores. They have been syntax-checked but have not yet been executed against the original AWS caches. Neural encoder embedding regeneration and full neural training remain documented by historical source code rather than fully integrated into the default executable path. No claim of raw-data end-to-end exact reproduction is made. The default cached inference route does not depend on notebook execution.
-
-Run local synthetic checks with:
+Run synthetic tests with:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## 8. Reproducibility Scope and Limitations
+
+The verified V3 reproduction path starts from saved intermediate retrieval scores, cached candidate features, and trained model checkpoints.
+
+The following operations have been verified:
+
+- Integrity of the distributed intermediate artifacts.
+- Reconstruction of the E05 final ranking without consuming its saved final ranking.
+- RoBERTa rank fusion.
+- V9 checkpoint prediction.
+- Final ranking fusion.
+- Byte-for-byte reproduction of the original final submission CSV.
+
+The following operations are not claimed to have been fully reproduced:
+
+- Complete neural encoder training from raw data.
+- Full regeneration of all product and query embeddings.
+- Full-test upstream retrieval feature reconstruction.
+- Exact historical V6 ensemble prediction from the currently available upstream checkpoints.
+- Complete end-to-end reproduction from raw reviews and product metadata alone.
+
+The original source code and optional reconstruction modules are retained to document the upstream methodology and support further verification.
+
+The default replay does not require access to test relevance labels, external inference APIs, or the original final prediction file.
+
+The reported reproducibility result is therefore specifically a verified intermediate-artifact and checkpoint-level reproduction of the final submission.
