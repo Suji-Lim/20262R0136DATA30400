@@ -20,7 +20,7 @@ Obtain the provided `project_release.zip` from the course (not a third-party cop
 
 Download the external archive containing the intermediate feature caches and checkpoints:
 
-**ASSET DOWNLOAD LINK: [REPLACE WITH THE ACTUAL GRADER-ACCESSIBLE LINK BEFORE SUBMISSION]**
+**ASSET DOWNLOAD LINK: [Download DATA304_V9_replay_assets.zip](https://drive.google.com/drive/folders/1budEcv-LIpIeYUdJXSq4WQy6yJFC1eK7?usp=drive_link)**
 
 Extract the archive into `assets/`, retaining the paths inside it:
 
