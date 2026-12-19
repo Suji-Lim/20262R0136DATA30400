@@ -1,0 +1,3465 @@
+# Historical notebook source excerpts (not standalone executable scripts)
+
+
+# Original Untitled.ipynb cell 190
+import gc
+import time
+import json
+import hashlib
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+
+from pathlib import Path
+from transformers import AutoModel, AutoTokenizer
+from tqdm.auto import tqdm
+
+ROOT = Path("/home/ec2-user/SageMaker")
+E5_ROOT = ROOT / "DATA304_E5_v1_private"
+
+E05_TEST_OUT = ROOT / "DATA304_E05_test_private"
+E05_EMB_OUT = E05_TEST_OUT / "embeddings"
+
+E05_EMB_OUT.mkdir(parents=True, exist_ok=True)
+
+N_TEST_E05 = 19858
+E5_DIM = 768
+
+# ==========================================
+# 1. Test 데이터 및 순서 확인
+# ==========================================
+
+assert len(test_groups) == N_TEST_E05
+assert len(test_texts) == N_TEST_E05
+
+assert all(
+    len(g) == 5 for g in test_groups
+)
+
+assert all(
+    isinstance(r, str)
+    for g in test_groups
+    for r in g
+)
+
+e05_test_concat = list(test_texts)
+
+e05_test_individual = [
+    r for g in test_groups for r in g
+]
+
+assert len(e05_test_individual) == N_TEST_E05 * 5
+
+assert all(
+    " ".join(g) == t
+    for g, t in zip(test_groups, e05_test_concat)
+), "Test concatenation mismatch"
+
+print("Test queries:", len(e05_test_concat))
+print("Individual reviews:", len(e05_test_individual))
+print("Test alignment: PASS")
+
+# ==========================================
+# 2. 기존 pretrained 모델 로드
+# ==========================================
+
+E5_PRETRAINED = E5_ROOT / "pretrained"
+
+assert (E5_PRETRAINED / "config.json").exists()
+
+gc.collect()
+torch.cuda.empty_cache()
+
+e05_e5_tokenizer = AutoTokenizer.from_pretrained(
+    str(E5_PRETRAINED),
+    local_files_only=True
+)
+
+e05_e5_model = AutoModel.from_pretrained(
+    str(E5_PRETRAINED),
+    local_files_only=True
+).to("cuda").eval()
+
+assert e05_e5_model.config.hidden_size == E5_DIM
+
+print("Local E5 checkpoint: LOADED")
+
+# ==========================================
+# 3. 기존 방식과 동일한 인코딩 함수
+# ==========================================
+
+@torch.inference_mode()
+def e05_encode(
+    model,
+    tokenizer,
+    texts,
+    max_length,
+    batch_size=64
+):
+    model.eval()
+
+    result = np.empty(
+        (len(texts), E5_DIM),
+        dtype=np.float32
+    )
+
+    for s in tqdm(
+        range(0, len(texts), batch_size),
+        desc=f"E5 query L{max_length}"
+    ):
+        e = min(s + batch_size, len(texts))
+
+        inputs = tokenizer(
+            ["query: " + t for t in texts[s:e]],
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+            pad_to_multiple_of=8,
+            return_tensors="pt"
+        ).to("cuda")
+
+        with torch.autocast(
+            "cuda",
+            dtype=torch.float16
+        ):
+            hidden = model(
+                **inputs
+            ).last_hidden_state
+
+        hidden = hidden.float()
+
+        mask = inputs[
+            "attention_mask"
+        ].unsqueeze(-1)
+
+        pooled = (
+            (hidden * mask).sum(dim=1)
+            / mask.sum(dim=1).clamp(min=1)
+        )
+
+        pooled = F.normalize(
+            pooled,
+            p=2,
+            dim=1
+        )
+
+        result[s:e] = pooled.cpu().numpy()
+
+    assert np.isfinite(result).all()
+
+    assert np.allclose(
+        np.linalg.norm(result, axis=1),
+        1.0,
+        atol=1e-5
+    )
+
+    return result
+
+# ==========================================
+# 4. Validation parity
+# ==========================================
+
+def e05_text_hash(texts):
+    h = hashlib.sha256()
+
+    for t in texts:
+        b = t.encode("utf-8")
+        h.update(len(b).to_bytes(8, "little"))
+        h.update(b)
+
+    return h.hexdigest()
+
+
+e05_val_groups = [
+    reviews_original(train[int(i)])
+    for i in vi
+]
+
+e05_val_concat = [
+    " ".join(g)
+    for g in e05_val_groups
+]
+
+e05_val_individual = [
+    r
+    for g in e05_val_groups
+    for r in g
+]
+
+parity_jobs = [
+    (
+        "E5",
+        e05_val_concat,
+        512,
+        "validation_concat_512",
+        32
+    ),
+    (
+        "E5M",
+        e05_val_individual,
+        256,
+        "validation_individual_256",
+        160
+    )
+]
+
+parity_records_e05 = []
+
+for key, texts, length, filename, n in parity_jobs:
+
+    meta = json.loads(
+        (
+            E5_ROOT / "zero_shot"
+            / f"{filename}.json"
+        ).read_text()
+    )
+
+    assert e05_text_hash(texts) == meta["input_sha256"], (
+        key, "Validation text hash mismatch"
+    )
+
+    reference = np.load(
+        E5_ROOT / "zero_shot" / f"{filename}.npy",
+        mmap_mode="r"
+    )[:n]
+
+    current = e05_encode(
+        e05_e5_model,
+        e05_e5_tokenizer,
+        texts[:n],
+        max_length=length,
+        batch_size=64
+    )
+
+    mae = float(
+        np.abs(current - reference).mean()
+    )
+
+    cosine = np.sum(
+        current * reference,
+        axis=1
+    )
+
+    parity_records_e05.append({
+        "model": key,
+        "MAE": mae,
+        "mean_cosine": float(cosine.mean()),
+        "min_cosine": float(cosine.min())
+    })
+
+    assert mae < 1e-4, (key, mae)
+    assert cosine.min() > 0.9999
+
+    print(key, "Validation parity: PASS")
+
+pd.DataFrame(parity_records_e05).to_csv(
+    E05_TEST_OUT / "e5_embedding_parity.csv",
+    index=False
+)
+
+display(pd.DataFrame(parity_records_e05))
+
+# ==========================================
+# 5. Test 임베딩 생성 및 중간 저장
+# ==========================================
+
+def e05_encode_cached(
+    name,
+    model,
+    tokenizer,
+    texts,
+    max_length,
+    checkpoint_dir,
+    batch_size=64,
+    block_size=2048
+):
+    out = E05_EMB_OUT / f"{name}.npy"
+    meta_path = E05_EMB_OUT / f"{name}.json"
+
+    block_dir = E05_EMB_OUT / f"{name}_blocks"
+    block_dir.mkdir(exist_ok=True)
+
+    # 체크포인트 파일 해시
+    checkpoint_dir = Path(checkpoint_dir)
+
+    weights_path = checkpoint_dir / "model.safetensors"
+
+    if not weights_path.exists():
+        weights_path = checkpoint_dir / "pytorch_model.bin"
+
+    assert weights_path.exists()
+
+    h = hashlib.sha256()
+
+    with open(weights_path, "rb") as f:
+        for chunk in iter(
+            lambda: f.read(8 * 1024**2), b""
+        ):
+            h.update(chunk)
+
+    identity = {
+        "model": name,
+        "checkpoint_sha256": h.hexdigest(),
+        "input_sha256": e05_text_hash(texts),
+        "count": len(texts),
+        "max_length": max_length,
+        "prefix": "query: ",
+        "pooling": "masked_mean",
+        "normalization": "l2",
+        "precision": "fp16",
+        "block_size": block_size
+    }
+
+    if meta_path.exists():
+
+        assert json.loads(
+            meta_path.read_text()
+        ) == identity, "Cache identity mismatch"
+
+    else:
+
+        assert not out.exists()
+        assert not list(block_dir.glob("*.npy"))
+
+        meta_path.write_text(
+            json.dumps(identity, indent=2)
+        )
+
+    if out.exists():
+
+        arr = np.load(out, mmap_mode="r")
+
+        assert arr.shape == (len(texts), E5_DIM)
+        assert arr.dtype == np.float32
+        assert np.isfinite(arr).all()
+
+        assert np.allclose(
+            np.linalg.norm(arr, axis=1),
+            1.0,
+            atol=1e-5
+        )
+
+        print(name, "CACHE LOADED")
+        return arr
+
+    start = time.time()
+
+    for s in range(0, len(texts), block_size):
+
+        e = min(s + block_size, len(texts))
+
+        block_path = block_dir / (
+            f"block_{s:06d}_{e:06d}.npy"
+        )
+
+        if block_path.exists():
+
+            block = np.load(block_path)
+
+            assert block.shape == (e-s, E5_DIM)
+            assert block.dtype == np.float32
+            assert np.isfinite(block).all()
+
+            assert np.allclose(
+                np.linalg.norm(block, axis=1),
+                1.0,
+                atol=1e-5
+            )
+
+            print(name, s, e, "REUSED")
+            continue
+
+        block = e05_encode(
+            model,
+            tokenizer,
+            texts[s:e],
+            max_length,
+            batch_size
+        )
+
+        tmp = block_path.with_suffix(".tmp.npy")
+
+        np.save(tmp, block)
+        tmp.replace(block_path)
+
+        print(name, s, e, "SAVED")
+
+    # 전체 블록 결합
+    tmp_out = out.with_suffix(".tmp.npy")
+
+    result = np.lib.format.open_memmap(
+        tmp_out,
+        mode="w+",
+        dtype=np.float32,
+        shape=(len(texts), E5_DIM)
+    )
+
+    for s in range(0, len(texts), block_size):
+
+        e = min(s + block_size, len(texts))
+
+        block_path = block_dir / (
+            f"block_{s:06d}_{e:06d}.npy"
+        )
+
+        result[s:e] = np.load(block_path)
+
+    result.flush()
+    del result
+
+    tmp_out.replace(out)
+
+    arr = np.load(out, mmap_mode="r")
+
+    assert np.isfinite(arr).all()
+
+    assert np.allclose(
+        np.linalg.norm(arr, axis=1),
+        1.0,
+        atol=1e-5
+    )
+
+    elapsed = time.time() - start
+
+    print(
+        name,
+        arr.shape,
+        f"{elapsed / 60:.2f} min",
+        "PASS"
+    )
+
+    return arr
+
+# ==========================================
+# 6. 실제 Test 추론
+# ==========================================
+
+E05_Q_E5 = e05_encode_cached(
+    "E5_test",
+    e05_e5_model,
+    e05_e5_tokenizer,
+    e05_test_concat,
+    max_length=512,
+    checkpoint_dir=E5_PRETRAINED,
+    batch_size=64
+)
+
+E05_Q_E5M = e05_encode_cached(
+    "E5M_test",
+    e05_e5_model,
+    e05_e5_tokenizer,
+    e05_test_individual,
+    max_length=256,
+    checkpoint_dir=E5_PRETRAINED,
+    batch_size=64
+)
+
+# ==========================================
+# 7. 결과 검증
+# ==========================================
+
+assert E05_Q_E5.shape == (19858, 768)
+assert E05_Q_E5M.shape == (99290, 768)
+
+print("\n=== E05 Test embedding summary ===")
+
+for name, arr in [
+    ("E5", E05_Q_E5),
+    ("E5M", E05_Q_E5M)
+]:
+    print(
+        name,
+        arr.shape,
+        arr.dtype,
+        "Finite:", np.isfinite(arr).all()
+    )
+
+del e05_e5_model, e05_e5_tokenizer
+
+gc.collect()
+torch.cuda.empty_cache()
+
+print("\nE5 / E5M test embeddings: PASS")
+
+
+
+
+# Original Untitled.ipynb cell 197
+import json
+import ast
+from pathlib import Path
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+# 1. 복구된 입력 보존
+assert len(e05_val_concat) == 1000
+assert len(e05_val_individual) == 5000
+assert len(e05_test_concat) == 19858
+assert len(e05_test_individual) == 99290
+
+# 2. 이전 임베딩 생성 코드 로드
+with open(ROOT / "Untitled.ipynb", encoding="utf-8") as f:
+    nb = json.load(f)
+
+source = "".join(nb["cells"][190]["source"])
+
+assert "def e05_encode_cached(" in source
+assert "parity_jobs = [" in source
+assert "E05_Q_E5M = e05_encode_cached(" in source
+
+# 3. 잘못된 전처리 구간 교체
+start_marker = "# 1. Test 데이터 및 순서 확인"
+end_marker = "# 2. 기존 pretrained 모델 로드"
+
+s = source.index(start_marker)
+e = source.index(end_marker, s)
+
+source = (
+    source[:s]
+    + """
+# 1. 복구된 E5 전용 입력 사용
+
+assert len(e05_test_concat) == 19858
+assert len(e05_test_individual) == 99290
+assert len(e05_test_groups) == 19858
+
+print("Recovered E5 test inputs: PASS")
+
+"""
+    + source[e:]
+)
+
+# 4. Validation 입력 재생성 부분 제거
+s = source.index("e05_val_groups = [")
+e = source.index("parity_jobs = [", s)
+
+source = (
+    source[:s]
+    + """
+# 기존 hash 검사를 통과한 입력 사용
+
+assert len(e05_val_concat) == 1000
+assert len(e05_val_individual) == 5000
+
+"""
+    + source[e:]
+)
+
+# 5. 원본 E5 배치 크기 적용
+source = source.replace(
+    '''max_length=512,
+    checkpoint_dir=E5_PRETRAINED,
+    batch_size=64''',
+    '''max_length=512,
+    checkpoint_dir=E5_PRETRAINED,
+    batch_size=32'''
+)
+
+source = source.replace(
+    "batch_size=64\n    )\n\n    mae",
+    "batch_size=32 if key == 'E5' else 64\n    )\n\n    mae"
+)
+
+# 6. 코드 구조 검사
+ast.parse(source)
+
+assert "reviews_original(" not in source
+assert "e05_test_concat = list(test_texts)" not in source
+
+print("Embedding pipeline patch: PASS")
+print("Starting E5 / E5M test inference")
+
+# 7. 수정된 코드 실행
+exec(compile(source, "e05_embedding_recovered", "exec"))
+
+
+
+
+# Original Untitled.ipynb cell 198
+import gc
+import time
+import numpy as np
+import pandas as pd
+import torch
+
+from pathlib import Path
+from transformers import AutoModel, AutoTokenizer
+
+ROOT = Path("/home/ec2-user/SageMaker")
+E5_ROOT = ROOT / "DATA304_E5_v1_private"
+
+# ==========================================
+# 1. 기존 모델 경로 설정
+# ==========================================
+
+jobs = {
+    "EF2": (
+        "contrastive_v1",
+        "E5_FT_E2"
+    ),
+    "EH03": (
+        "hard_negative_v1",
+        "E5_HN03"
+    ),
+    "EH05": (
+        "hard_negative_v1",
+        "E5_HN05"
+    )
+}
+
+# 이전 임베딩 생성 함수 확인
+assert callable(e05_encode)
+assert callable(e05_encode_cached)
+
+# ==========================================
+# 2. 기존 리뷰 전처리 복구
+# ==========================================
+
+def e05_ft_review_group(row):
+
+    return [
+        v if isinstance(v, str)
+        else " ".join(
+            v[k]
+            for k in (
+                "title", "text", "review_text",
+                "reviewText", "body", "content",
+                "review", "summary"
+            )
+            if isinstance(v.get(k), str)
+        )
+        for v in row["reviews"]
+    ]
+
+
+ft_val_texts = [
+    " ".join(e05_ft_review_group(train[int(i)]))
+    for i in vi
+]
+
+ft_test_texts = [
+    " ".join(e05_ft_review_group(row))
+    for row in test_queries
+]
+
+assert len(ft_val_texts) == 1000
+assert len(ft_test_texts) == 19858
+
+# 전처리 후보
+input_options = {
+    "original": (
+        ft_val_texts,
+        ft_test_texts
+    ),
+    "flatten": (
+        e05_val_concat,
+        e05_test_concat
+    )
+}
+
+# ==========================================
+# 3. 체크포인트 및 검증 임베딩 탐색
+# ==========================================
+
+resolved_jobs = {}
+
+for key, (folder, model_name) in jobs.items():
+
+    base = E5_ROOT / folder
+    eval_dir = base / "evaluation" / model_name
+
+    checkpoints = [
+        p.parent
+        for p in base.rglob("config.json")
+        if model_name.lower() in str(p.parent).lower()
+        and (
+            (p.parent / "model.safetensors").exists()
+            or
+            (p.parent / "pytorch_model.bin").exists()
+        )
+    ]
+
+    checkpoints = sorted(set(checkpoints))
+
+    assert len(checkpoints) == 1, (
+        key,
+        "Checkpoint path ambiguous",
+        [str(p) for p in checkpoints]
+    )
+
+    reference_paths = []
+
+    for p in eval_dir.glob("*.npy"):
+
+        arr = np.load(
+            p,
+            mmap_mode="r",
+            allow_pickle=False
+        )
+
+        if arr.shape == (1000, 768):
+            reference_paths.append(p)
+
+        del arr
+
+    assert len(reference_paths) == 1, (
+        key,
+        "Validation embedding not uniquely identified",
+        [str(p) for p in reference_paths]
+    )
+
+    saved_vi = np.load(
+        eval_dir / "validation_indices.npy"
+    )
+
+    assert np.array_equal(saved_vi, vi)
+
+    resolved_jobs[key] = (
+        checkpoints[0],
+        reference_paths[0]
+    )
+
+    print(
+        key,
+        "| Checkpoint:", checkpoints[0].name,
+        "| Reference:", reference_paths[0].name,
+        "| Index: PASS"
+    )
+
+# ==========================================
+# 4. Validation parity 및 Test 추론
+# ==========================================
+
+E05_FT_EMB = {}
+ft_parity_records = []
+
+for key, (checkpoint, ref_path) in resolved_jobs.items():
+
+    print(f"\n=== {key} ===")
+
+    start = time.time()
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(checkpoint),
+        local_files_only=True,
+        trust_remote_code=False
+    )
+
+    model = AutoModel.from_pretrained(
+        str(checkpoint),
+        local_files_only=True,
+        trust_remote_code=False
+    ).to("cuda").eval()
+
+    reference = np.load(
+        ref_path,
+        mmap_mode="r"
+    )
+
+    # 긴 리뷰를 포함하도록 검증 샘플 선택
+    lengths = np.array([
+        len(t) for t in ft_val_texts
+    ])
+
+    sample_ix = np.sort(
+        np.argsort(lengths)[-32:]
+    )
+
+    ref_sample = np.asarray(
+        reference[sample_ix]
+    )
+
+    candidates = []
+
+    # 기존 설정 복구를 위한 비교
+    for mode, (val_texts, _) in input_options.items():
+
+        sample_texts = [
+            val_texts[int(i)]
+            for i in sample_ix
+        ]
+
+        for max_length in [256, 384, 512]:
+
+            current = e05_encode(
+                model,
+                tokenizer,
+                sample_texts,
+                max_length=max_length,
+                batch_size=32
+            )
+
+            mae = float(
+                np.abs(
+                    current - ref_sample
+                ).mean()
+            )
+
+            min_cosine = float(
+                np.sum(
+                    current * ref_sample,
+                    axis=1
+                ).min()
+            )
+
+            candidates.append({
+                "model": key,
+                "preprocessing": mode,
+                "max_length": max_length,
+                "MAE": mae,
+                "min_cosine": min_cosine
+            })
+
+    parity_df = pd.DataFrame(
+        candidates
+    ).sort_values(
+        "MAE"
+    ).reset_index(drop=True)
+
+    display(parity_df)
+
+    best = parity_df.iloc[0]
+
+    assert best["MAE"] < 1e-4, (
+        key,
+        "Embedding parity failed"
+    )
+
+    assert best["min_cosine"] > 0.9999
+
+    mode = str(best["preprocessing"])
+    max_length = int(best["max_length"])
+
+    # 다른 입력에서도 동일한 설정인지 추가 확인
+    confirm_ix = np.random.default_rng(
+        42
+    ).choice(
+        1000,
+        size=128,
+        replace=False
+    )
+
+    val_texts, selected_test_texts = input_options[mode]
+
+    confirm = e05_encode(
+        model,
+        tokenizer,
+        [val_texts[int(i)] for i in confirm_ix],
+        max_length=max_length,
+        batch_size=32
+    )
+
+    confirm_ref = np.asarray(
+        reference[confirm_ix]
+    )
+
+    confirm_mae = float(
+        np.abs(confirm - confirm_ref).mean()
+    )
+
+    confirm_cosine = float(
+        np.sum(
+            confirm * confirm_ref,
+            axis=1
+        ).min()
+    )
+
+    assert confirm_mae < 1e-4
+    assert confirm_cosine > 0.9999
+
+    print("Selected preprocessing:", mode)
+    print("Selected max length:", max_length)
+    print("Confirmation MAE:", confirm_mae)
+    print("Confirmation cosine:", confirm_cosine)
+    print(key, "Validation parity: PASS")
+
+    # Test 임베딩 생성 및 중간 저장
+    E05_FT_EMB[key] = e05_encode_cached(
+        f"{key}_test",
+        model,
+        tokenizer,
+        selected_test_texts,
+        max_length=max_length,
+        checkpoint_dir=checkpoint,
+        batch_size=32
+    )
+
+    assert E05_FT_EMB[key].shape == (
+        19858, 768
+    )
+
+    ft_parity_records.append({
+        **best.to_dict(),
+        "confirmation_MAE": confirm_mae,
+        "confirmation_min_cosine": confirm_cosine,
+        "seconds": time.time() - start
+    })
+
+    pd.DataFrame(ft_parity_records).to_csv(
+        E05_TEST_OUT / "ft_embedding_parity.csv",
+        index=False
+    )
+
+    del model, tokenizer, reference
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+# ==========================================
+# 5. 최종 결과 정리
+# ==========================================
+
+E05_Q_EF2 = E05_FT_EMB["EF2"]
+E05_Q_EH03 = E05_FT_EMB["EH03"]
+E05_Q_EH05 = E05_FT_EMB["EH05"]
+
+print("\n=== Fine-tuned E5 embedding summary ===")
+
+for key, arr in E05_FT_EMB.items():
+
+    assert arr.shape == (19858, 768)
+    assert np.isfinite(arr).all()
+
+    print(
+        key,
+        arr.shape,
+        arr.dtype,
+        "PASS"
+    )
+
+display(pd.DataFrame(ft_parity_records))
+
+print("\nAll fine-tuned E5 test embeddings: PASS")
+
+
+
+
+# Original Untitled.ipynb cell 199
+from pathlib import Path
+import numpy as np
+
+ROOT = Path("/home/ec2-user/SageMaker")
+E5_ROOT = ROOT / "DATA304_E5_v1_private"
+
+print("=== Fine-tuned E5 checkpoint files ===")
+
+for folder in ["contrastive_v1", "hard_negative_v1"]:
+
+    base = E5_ROOT / folder
+
+    print(f"\n=== {folder} ===")
+    print("Directory exists:", base.exists())
+
+    for p in sorted(base.rglob("*")):
+
+        if not p.is_file():
+            continue
+
+        if (
+            p.suffix in [".pt", ".pth", ".bin", ".safetensors"]
+            or p.name in [
+                "config.json",
+                "tokenizer.json",
+                "model.safetensors.index.json",
+                "pytorch_model.bin.index.json"
+            ]
+        ):
+            print(
+                p.relative_to(E5_ROOT),
+                "|",
+                round(p.stat().st_size / 1024**2, 2),
+                "MiB"
+            )
+
+print("\n=== Validation embedding files ===")
+
+for folder, name in [
+    ("contrastive_v1", "E5_FT_E2"),
+    ("hard_negative_v1", "E5_HN03"),
+    ("hard_negative_v1", "E5_HN05")
+]:
+
+    base = E5_ROOT / folder / "evaluation" / name
+
+    print(f"\n=== {name} ===")
+
+    for p in sorted(base.glob("*.npy")):
+
+        arr = np.load(
+            p,
+            mmap_mode="r",
+            allow_pickle=False
+        )
+
+        print(p.name, arr.shape, arr.dtype)
+
+        del arr
+
+print("\n=== Existing encoder signatures ===")
+
+import inspect
+
+for name in ["e05_encode", "e05_encode_cached"]:
+
+    fn = globals().get(name)
+
+    if callable(fn):
+        print(name, inspect.signature(fn))
+    else:
+        print(name, "MISSING")
+
+print("\nCheckpoint inspection: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 200
+import gc
+import time
+import numpy as np
+import pandas as pd
+import torch
+
+from pathlib import Path
+from transformers import AutoModel, AutoTokenizer
+
+ROOT = Path("/home/ec2-user/SageMaker")
+E5_ROOT = ROOT / "DATA304_E5_v1_private"
+
+# ==========================================
+# 1. 확인된 실제 경로 지정
+# ==========================================
+
+jobs = {
+    "EF2": {
+        "checkpoint": E5_ROOT / "contrastive_v1/epoch_2",
+        "evaluation": E5_ROOT / "contrastive_v1/evaluation/E5_FT_E2"
+    },
+    "EH03": {
+        "checkpoint": E5_ROOT / "hard_negative_v1/training/E5_HN03",
+        "evaluation": E5_ROOT / "hard_negative_v1/evaluation/E5_HN03"
+    },
+    "EH05": {
+        "checkpoint": E5_ROOT / "hard_negative_v1/training/E5_HN05",
+        "evaluation": E5_ROOT / "hard_negative_v1/evaluation/E5_HN05"
+    }
+}
+
+assert callable(e05_encode)
+assert callable(e05_encode_cached)
+
+for key, job in jobs.items():
+
+    cp = job["checkpoint"]
+    ev = job["evaluation"]
+
+    for filename in [
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json"
+    ]:
+        assert (cp / filename).exists(), (key, filename)
+
+    for filename in [
+        "validation.npy",
+        "validation_indices.npy",
+        "products.npy"
+    ]:
+        assert (ev / filename).exists(), (key, filename)
+
+    assert np.array_equal(
+        np.load(ev / "validation_indices.npy"),
+        vi
+    )
+
+    print(key, "Checkpoint and indices: PASS")
+
+# ==========================================
+# 2. 전처리 후보 준비
+# ==========================================
+
+def e05_ft_review_group(row):
+
+    return [
+        v if isinstance(v, str)
+        else " ".join(
+            v[k]
+            for k in (
+                "title", "text", "review_text",
+                "reviewText", "body", "content",
+                "review", "summary"
+            )
+            if isinstance(v.get(k), str)
+        )
+        for v in row["reviews"]
+    ]
+
+
+ft_val_texts = [
+    " ".join(e05_ft_review_group(train[int(i)]))
+    for i in vi
+]
+
+ft_test_texts = [
+    " ".join(e05_ft_review_group(row))
+    for row in test_queries
+]
+
+input_options = {
+    "text_only": (
+        ft_val_texts,
+        ft_test_texts
+    ),
+    "flatten": (
+        e05_val_concat,
+        e05_test_concat
+    )
+}
+
+for mode, (val_texts, tst_texts) in input_options.items():
+
+    assert len(val_texts) == 1000
+    assert len(tst_texts) == 19858
+
+print("\nInput preparation: PASS")
+
+# ==========================================
+# 3. Validation 재현 검증
+# ==========================================
+
+E05_FT_EMB = {}
+ft_parity_records = []
+
+rng = np.random.default_rng(42)
+
+random_ix = rng.choice(
+    1000,
+    size=64,
+    replace=False
+)
+
+long_ix = np.argsort([
+    len(t) for t in e05_val_concat
+])[-64:]
+
+sample_ix = np.unique(
+    np.concatenate([random_ix, long_ix])
+)
+
+for key, job in jobs.items():
+
+    print(f"\n=== {key} ===")
+
+    start = time.time()
+
+    checkpoint = job["checkpoint"]
+    evaluation = job["evaluation"]
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(checkpoint),
+        local_files_only=True,
+        trust_remote_code=False
+    )
+
+    model = AutoModel.from_pretrained(
+        str(checkpoint),
+        local_files_only=True,
+        trust_remote_code=False
+    ).to("cuda").eval()
+
+    reference = np.load(
+        evaluation / "validation.npy",
+        mmap_mode="r"
+    )
+
+    assert reference.shape == (1000, 768)
+
+    ref_sample = np.asarray(
+        reference[sample_ix]
+    )
+
+    records = []
+
+    for mode, (val_texts, _) in input_options.items():
+
+        sample_texts = [
+            val_texts[int(i)]
+            for i in sample_ix
+        ]
+
+        for max_length in [256, 384, 512]:
+
+            current = e05_encode(
+                model,
+                tokenizer,
+                sample_texts,
+                max_length=max_length,
+                batch_size=32
+            )
+
+            mae = float(
+                np.abs(current - ref_sample).mean()
+            )
+
+            cosine = np.sum(
+                current * ref_sample,
+                axis=1
+            )
+
+            records.append({
+                "model": key,
+                "preprocessing": mode,
+                "max_length": max_length,
+                "MAE": mae,
+                "mean_cosine": float(cosine.mean()),
+                "min_cosine": float(cosine.min())
+            })
+
+    parity_df = pd.DataFrame(records).sort_values(
+        "MAE"
+    ).reset_index(drop=True)
+
+    display(parity_df)
+
+    passed = parity_df[
+        (parity_df["MAE"] < 1e-4)
+        & (parity_df["min_cosine"] > 0.9999)
+    ]
+
+    assert len(passed) > 0, (
+        key,
+        "No matching preprocessing"
+    )
+
+    best = passed.iloc[0]
+
+    mode = str(best["preprocessing"])
+    max_length = int(best["max_length"])
+
+    val_texts, selected_test_texts = input_options[mode]
+
+    print("Selected preprocessing:", mode)
+    print("Selected max length:", max_length)
+
+    # ======================================
+    # 4. 전체 Validation 1000개 재현
+    # ======================================
+
+    reproduced = e05_encode(
+        model,
+        tokenizer,
+        val_texts,
+        max_length=max_length,
+        batch_size=32
+    )
+
+    full_mae = float(
+        np.abs(reproduced - reference).mean()
+    )
+
+    full_cosine = np.sum(
+        reproduced * reference,
+        axis=1
+    )
+
+    assert full_mae < 1e-4, (key, full_mae)
+    assert full_cosine.min() > 0.9999
+
+    # 여러 설정이 통과하면 임의 선택하지 않음
+    assert len(passed) == 1, (
+        key,
+        "Multiple preprocessing settings matched",
+        passed[["preprocessing", "max_length"]].values.tolist()
+    )
+
+    print("Full validation MAE:", full_mae)
+    print("Full validation min cosine:", float(full_cosine.min()))
+    print(key, "Full validation parity: PASS")
+
+    # ======================================
+    # 5. Test 임베딩 생성 및 저장
+    # ======================================
+
+    E05_FT_EMB[key] = e05_encode_cached(
+        f"{key}_test",
+        model,
+        tokenizer,
+        selected_test_texts,
+        max_length=max_length,
+        checkpoint_dir=checkpoint,
+        batch_size=32
+    )
+
+    assert E05_FT_EMB[key].shape == (19858, 768)
+    assert np.isfinite(E05_FT_EMB[key]).all()
+
+    ft_parity_records.append({
+        "model": key,
+        "preprocessing": mode,
+        "max_length": max_length,
+        "validation_count": 1000,
+        "MAE": full_mae,
+        "mean_cosine": float(full_cosine.mean()),
+        "min_cosine": float(full_cosine.min()),
+        "seconds": time.time() - start
+    })
+
+    pd.DataFrame(ft_parity_records).to_csv(
+        E05_TEST_OUT / "ft_embedding_parity.csv",
+        index=False
+    )
+
+    del model, tokenizer, reference, reproduced
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+# ==========================================
+# 6. 최종 결과 검증
+# ==========================================
+
+E05_Q_EF2 = E05_FT_EMB["EF2"]
+E05_Q_EH03 = E05_FT_EMB["EH03"]
+E05_Q_EH05 = E05_FT_EMB["EH05"]
+
+print("\n=== All E5 test embedding summary ===")
+
+all_e5_embeddings = {
+    "E5": E05_Q_E5,
+    "E5M": E05_Q_E5M,
+    "EF2": E05_Q_EF2,
+    "EH03": E05_Q_EH03,
+    "EH05": E05_Q_EH05
+}
+
+for key, arr in all_e5_embeddings.items():
+
+    expected = (
+        (99290, 768)
+        if key == "E5M"
+        else (19858, 768)
+    )
+
+    assert arr.shape == expected
+    assert np.isfinite(arr).all()
+
+    print(key, arr.shape, arr.dtype, "PASS")
+
+display(pd.DataFrame(ft_parity_records))
+
+print("\nAll E5 test embeddings: PASS")
+
+
+
+
+# Original Untitled.ipynb cell 201
+import gc
+import time
+import numpy as np
+import pandas as pd
+import torch
+
+from pathlib import Path
+
+ROOT = Path("/home/ec2-user/SageMaker")
+E5_ROOT = ROOT / "DATA304_E5_v1_private"
+ZERO_OUT = E5_ROOT / "zero_shot"
+
+E05_KEYS = ["E5", "E5M", "EF2", "EH03", "EH05"]
+
+# ==========================================
+# 1. 상품 임베딩 연결
+# ==========================================
+
+e05_product_paths = {
+    "E5": ZERO_OUT / "products_all_256.npy",
+    "E5M": ZERO_OUT / "products_all_256.npy",
+
+    "EF2": E5_ROOT /
+        "contrastive_v1/evaluation/E5_FT_E2/products.npy",
+
+    "EH03": E5_ROOT /
+        "hard_negative_v1/evaluation/E5_HN03/products.npy",
+
+    "EH05": E5_ROOT /
+        "hard_negative_v1/evaluation/E5_HN05/products.npy"
+}
+
+E05_P = {}
+
+for key, path in e05_product_paths.items():
+
+    assert path.exists(), (key, path)
+
+    arr = np.load(
+        path,
+        mmap_mode="r",
+        allow_pickle=False
+    )
+
+    assert arr.shape == (50000, 768)
+    assert arr.dtype == np.float32
+    assert np.isfinite(arr).all()
+
+    E05_P[key] = arr
+
+    print(key, "Product embeddings: PASS")
+
+# ==========================================
+# 2. Test 및 Validation 임베딩 연결
+# ==========================================
+
+E05_Q_TEST = {
+    "E5": E05_Q_E5,
+    "E5M": E05_Q_E5M,
+    "EF2": E05_Q_EF2,
+    "EH03": E05_Q_EH03,
+    "EH05": E05_Q_EH05
+}
+
+E05_Q_VAL = {
+    "E5": np.load(
+        ZERO_OUT / "validation_concat_512.npy",
+        mmap_mode="r"
+    ),
+
+    "E5M": np.load(
+        ZERO_OUT / "validation_individual_256.npy",
+        mmap_mode="r"
+    ),
+
+    "EF2": np.load(
+        jobs["EF2"]["evaluation"] / "validation.npy",
+        mmap_mode="r"
+    ),
+
+    "EH03": np.load(
+        jobs["EH03"]["evaluation"] / "validation.npy",
+        mmap_mode="r"
+    ),
+
+    "EH05": np.load(
+        jobs["EH05"]["evaluation"] / "validation.npy",
+        mmap_mode="r"
+    )
+}
+
+# ==========================================
+# 3. 상품 임베딩 GPU 상주
+# ==========================================
+
+gc.collect()
+torch.cuda.empty_cache()
+
+E05_P_GPU = {}
+
+for key in E05_KEYS:
+
+    if key == "E5M":
+
+        E05_P_GPU[key] = E05_P_GPU["E5"]
+
+    else:
+
+        E05_P_GPU[key] = torch.tensor(
+            np.asarray(E05_P[key]),
+            dtype=torch.float32,
+            device="cuda"
+        )
+
+print("\nProduct GPU cache: READY")
+
+# ==========================================
+# 4. 배치 단위 Retrieval 함수
+# ==========================================
+
+@torch.inference_mode()
+def e05_retrieve_batch(s, e, split="test"):
+
+    assert split in ["test", "validation"]
+
+    queries = (
+        E05_Q_TEST
+        if split == "test"
+        else E05_Q_VAL
+    )
+
+    n = e - s
+
+    assert n > 0
+    assert s >= 0
+    assert e <= (
+        19858 if split == "test" else 1000
+    )
+
+    result = {}
+
+    for key in E05_KEYS:
+
+        if key == "E5M":
+
+            q = torch.tensor(
+                np.asarray(
+                    queries[key][s*5:e*5]
+                ),
+                dtype=torch.float32,
+                device="cuda"
+            )
+
+            scores = (
+                q @ E05_P_GPU[key].T
+            ).reshape(n, 5, 50000)
+
+            scores = (
+                0.5 * scores.mean(dim=1)
+                + 0.5 * scores.max(dim=1).values
+            )
+
+        else:
+
+            q = torch.tensor(
+                np.asarray(queries[key][s:e]),
+                dtype=torch.float32,
+                device="cuda"
+            )
+
+            scores = q @ E05_P_GPU[key].T
+
+        scores = scores.cpu().numpy()
+
+        assert scores.shape == (n, 50000)
+        assert np.isfinite(scores).all()
+
+        result[key] = scores
+
+    return result
+
+# ==========================================
+# 5. 기존 검색 점수와 비교
+# ==========================================
+
+reference_paths = {
+    "E5": E5_ROOT /
+        "zero_shot_scores/E5_Z03_scores.npy",
+
+    "E5M": E5_ROOT /
+        "zero_shot_scores/E5_Z05C_scores.npy",
+
+    "EF2": jobs["EF2"]["evaluation"] / "scores.npy",
+
+    "EH03": jobs["EH03"]["evaluation"] / "scores.npy",
+
+    "EH05": jobs["EH05"]["evaluation"] / "scores.npy"
+}
+
+
+def e05_row_zscore(a):
+
+    return (
+        (a - a.mean(axis=1, keepdims=True))
+        / (a.std(axis=1, keepdims=True) + 1e-8)
+    )
+
+
+current = e05_retrieve_batch(
+    0, 64, split="validation"
+)
+
+records = []
+E05_SCORE_MODE = {}
+
+for key in E05_KEYS:
+
+    reference = np.load(
+        reference_paths[key],
+        mmap_mode="r"
+    )[:64]
+
+    raw = current[key]
+    normalized = e05_row_zscore(raw)
+
+    raw_mae = float(
+        np.abs(raw - reference).mean()
+    )
+
+    z_mae = float(
+        np.abs(normalized - reference).mean()
+    )
+
+    mode = (
+        "raw"
+        if raw_mae < z_mae
+        else "zscore"
+    )
+
+    selected = (
+        raw if mode == "raw"
+        else normalized
+    )
+
+    mae = float(
+        np.abs(selected - reference).mean()
+    )
+
+    max_error = float(
+        np.abs(selected - reference).max()
+    )
+
+    order_current = np.argsort(
+        -selected,
+        axis=1,
+        kind="stable"
+    )[:, :200]
+
+    order_reference = np.argsort(
+        -reference,
+        axis=1,
+        kind="stable"
+    )[:, :200]
+
+    overlap = np.mean([
+        len(np.intersect1d(a, b)) / 200
+        for a, b in zip(
+            order_current,
+            order_reference
+        )
+    ])
+
+    E05_SCORE_MODE[key] = mode
+
+    records.append({
+        "model": key,
+        "reference_mode": mode,
+        "MAE": mae,
+        "max_error": max_error,
+        "top200_overlap": overlap
+    })
+
+parity_scores_df = pd.DataFrame(records)
+
+display(parity_scores_df)
+
+assert (
+    parity_scores_df["MAE"] < 1e-4
+).all(), "Retrieval score mismatch"
+
+assert (
+    parity_scores_df["top200_overlap"] > 0.999
+).all(), "Retrieval ranking mismatch"
+
+parity_scores_df.to_csv(
+    E05_TEST_OUT / "retrieval_score_parity.csv",
+    index=False
+)
+
+del current
+
+print("\nE5 retrieval score parity: PASS")
+
+# ==========================================
+# 6. 실제 Test 32개 추론
+# ==========================================
+
+start = time.time()
+
+test_sample_scores = e05_retrieve_batch(
+    0, 32, split="test"
+)
+
+print("\n=== Test retrieval benchmark ===")
+
+for key, arr in test_sample_scores.items():
+
+    print(
+        key,
+        arr.shape,
+        arr.dtype,
+        "PASS"
+    )
+
+elapsed = time.time() - start
+
+print("Batch seconds:", round(elapsed, 4))
+print("Queries/sec:", round(32 / elapsed, 2))
+
+del test_sample_scores
+
+gc.collect()
+
+free, total = torch.cuda.mem_get_info()
+
+print(
+    "Free VRAM:",
+    round(free / 1024**3, 2),
+    "GiB"
+)
+
+print("\nE05 batch retrieval: READY")
+
+
+
+
+# Original Untitled.ipynb cell 202
+import json
+import ast
+from pathlib import Path
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+path = ROOT / "첫번째 모델_e5없음.ipynb"
+
+nb = json.loads(path.read_text(encoding="utf-8"))
+
+# 기존 추론 관련 코드만 추출
+for i in [50, 64, 65, 67]:
+
+    source = "".join(nb["cells"][i]["source"])
+
+    print(f"\n=== Original Cell {i} ===")
+    print(source)
+
+# 현재 런타임 의존성 일괄 확인
+print("\n=== Runtime dependencies ===")
+
+names = [
+    "P_EMB", "V_EMB", "T_EMB",
+    "sparse_vec", "sparse_idf",
+    "fields", "products",
+    "cat_product", "cat_test",
+    "cat_product_levels", "cat_test_levels",
+    "retrieve_batch",
+    "make_retrieval_features",
+    "make_category_features",
+    "v5_pair_features",
+    "make_ce_features_v6",
+    "ce_inference_v4",
+    "ce_model",
+    "best_config_v3",
+    "best_ensemble_config_v6",
+    "experiments_v6"
+]
+
+for name in names:
+    print(name, "READY" if name in globals() else "MISSING")
+
+print("\n=== Final model configuration ===")
+
+for name in [
+    "best_config_v3",
+    "best_ensemble_config_v6",
+    "experiments_v6"
+]:
+    if name in globals():
+        print(name, globals()[name])
+
+print("\nSource recovery: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 203
+import json
+import gc
+import time
+import ast
+import numpy as np
+
+from pathlib import Path
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.preprocessing import normalize
+
+ROOT = Path("/home/ec2-user/SageMaker")
+N_PRODUCTS = 50000
+N_TEST = 19858
+
+start = time.time()
+
+# 1. 기존 함수 복구
+old_nb = json.loads(
+    (ROOT / "첫번째 모델_e5없음.ipynb")
+    .read_text(encoding="utf-8")
+)
+
+for i in [50, 64, 65, 67]:
+    source = "".join(old_nb["cells"][i]["source"])
+
+    # 함수 정의만 가져오기
+    tree = ast.parse(source)
+    tree.body = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    ]
+
+    exec(compile(tree, f"recovered_{i}", "exec"))
+
+# 2. 원본 전처리 복구
+def txt(x):
+    if isinstance(x, str):
+        return x
+    if isinstance(x, list):
+        return " ".join(map(txt, x))
+    if isinstance(x, dict):
+        return " ".join(map(txt, x.values()))
+    return ""
+
+fields = ["title", "store", "features", "description"]
+
+products = [
+    " ".join(txt(r.get(f)) for f in fields)
+    for r in cat
+]
+
+pipeline_titles = [
+    txt(r.get("title")) for r in cat
+]
+
+validation_groups = [
+    reviews_original(train[int(i)])
+    for i in vi
+]
+
+validation_texts = [
+    " ".join(g) for g in validation_groups
+]
+
+test_groups = [
+    reviews_original(row)
+    for row in test_queries
+]
+
+test_texts = [
+    " ".join(g) for g in test_groups
+]
+
+assert len(products) == N_PRODUCTS
+assert len(test_texts) == N_TEST
+
+# 3. Sparse Index 복구
+sparse_vec = CountVectorizer(
+    dtype=np.float32,
+    min_df=2,
+    max_features=200000,
+    stop_words="english"
+)
+
+x = sparse_vec.fit_transform(products).tocsr()
+
+sparse_df = np.bincount(
+    x.indices,
+    minlength=x.shape[1]
+)
+
+sparse_idf = (
+    np.log(
+        (1 + N_PRODUCTS) / (1 + sparse_df)
+    ) + 1
+).astype(np.float32)
+
+def sparse_tf(matrix, power):
+    matrix = matrix.copy().tocsr()
+    matrix.data[:] = 1 + np.log(matrix.data)
+    matrix.data *= sparse_idf[matrix.indices] ** power
+    return matrix
+
+sparse_mat = normalize(
+    sparse_tf(
+        x + 3 * sparse_vec.transform(pipeline_titles),
+        1.0
+    ),
+    copy=False
+).T.tocsr()
+
+del x
+gc.collect()
+
+analyze = sparse_vec.build_analyzer()
+vocab = sparse_vec.vocabulary_
+
+def terms(text):
+    return set(analyze(text))
+
+fieldsets = [
+    [terms(txt(r.get(f))) for r in cat]
+    for f in fields
+]
+
+print("Sparse index: READY")
+
+# 4. 기존 Dense 임베딩 연결
+DENSE_OUT = (
+    ROOT / "DATA304_final_pipeline_private"
+    / "dense_embeddings"
+)
+
+assert DENSE_OUT.exists(), DENSE_OUT
+
+P_EMB = {}
+V_EMB = {}
+T_EMB = {}
+
+for key in ["B", "D", "BH", "DH"]:
+
+    folder = DENSE_OUT / key
+
+    P_EMB[key] = np.load(
+        folder / "products.npy", mmap_mode="r"
+    )
+    V_EMB[key] = np.load(
+        folder / "validation.npy", mmap_mode="r"
+    )
+    T_EMB[key] = np.load(
+        folder / "test.npy", mmap_mode="r"
+    )
+
+    print(key, "Embeddings loaded")
+
+P_EMB["L02"] = P_EMB["BH"]
+
+for split, target in [
+    ("validation", V_EMB),
+    ("test", T_EMB)
+]:
+
+    paths = list(
+        DENSE_OUT.rglob(f"{split}_L02.npy")
+    )
+
+    if not paths:
+        paths = [
+            p for p in
+            DENSE_OUT.rglob(f"{split}.npy")
+            if p.parent.name == "L02"
+        ]
+
+    assert len(paths) == 1, (split, paths)
+
+    target["L02"] = np.load(
+        paths[0], mmap_mode="r"
+    )
+
+RETRIEVAL_KEYS = [
+    "S", "C", "B", "D", "BH", "DH", "L02"
+]
+
+# 5. 기존 V4 feature와 통합 검증
+feature_dir = (
+    ROOT / "DATA304_E5_v1_private"
+    / "ltr_v2/features_v4"
+)
+
+ref_x = np.load(
+    feature_dir / "X_v4.npy",
+    mmap_mode="r"
+)
+
+ref_c = np.load(
+    feature_dir / "candidates.npy",
+    mmap_mode="r"
+)
+
+ref_sizes = np.load(feature_dir / "sizes.npy")
+ref_ix = np.load(feature_dir / "indices.npy")
+
+ref_offsets = np.r_[0, np.cumsum(ref_sizes)]
+
+assert np.array_equal(ref_ix[3000:], vi)
+
+a = retrieve_batch(0, 16, "validation")
+
+errors = []
+candidate_matches = []
+
+for i in range(16):
+
+    c, x = make_retrieval_features(
+        a[i],
+        validation_texts[i],
+        validation_groups[i]
+    )
+
+    s = ref_offsets[3000+i]
+    e = ref_offsets[3001+i]
+
+    old_c = ref_c[s:e]
+
+    candidate_matches.append(
+        np.array_equal(c, old_c)
+    )
+
+    common, new_pos, old_pos = np.intersect1d(
+        c, old_c, return_indices=True
+    )
+
+    assert len(common) > 0
+
+    errors.append(
+        np.abs(
+            x[new_pos] -
+            ref_x[s:e, :73][old_pos]
+        )
+    )
+
+error = np.concatenate(errors)
+
+print("\n=== Base retrieval recovery ===")
+print("Exact candidate matches:", sum(candidate_matches), "/ 16")
+print("Feature MAE:", float(error.mean()))
+print("Feature max error:", float(error.max()))
+
+print(
+    "Column MAE:",
+    np.round(error.mean(axis=0), 6)
+)
+
+# 6. Test retrieval 연결 확인
+a_test = retrieve_batch(0, 16, "test")
+
+assert a_test.shape == (16, 7, 50000)
+
+del a, a_test
+gc.collect()
+
+print("Test retrieval: READY")
+print("Elapsed:", round(time.time()-start, 2), "sec")
+
+
+
+
+# Original Untitled.ipynb cell 204
+import ast
+import re
+import gc
+import numpy as np
+
+# 1. 기존 Lexical Feature 정의 복구
+wanted = {"terms", "analyze", "vocab", "fieldsets"}
+
+recovered = set()
+
+for i, cell in enumerate(old_nb["cells"][:65]):
+
+    if cell.get("cell_type") != "code":
+        continue
+
+    source = "".join(cell["source"])
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        continue
+
+    for node in tree.body:
+
+        names = set()
+
+        if isinstance(node, ast.FunctionDef):
+            names.add(node.name)
+
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+
+        if not names or not names.issubset(wanted):
+            continue
+
+        module = ast.Module(
+            body=[node],
+            type_ignores=[]
+        )
+
+        exec(
+            compile(module, f"original_cell_{i}", "exec"),
+            globals()
+        )
+
+        recovered.update(names)
+
+        print("Recovered:", names, "| Cell:", i)
+
+assert recovered == wanted, (
+    "Missing definitions",
+    wanted - recovered
+)
+
+assert len(fieldsets) == 4
+
+# 2. 수정된 Feature 재현 검증
+a = retrieve_batch(0, 16, "validation")
+
+errors = []
+candidate_matches = []
+
+for i in range(16):
+
+    c, x = make_retrieval_features(
+        a[i],
+        validation_texts[i],
+        validation_groups[i]
+    )
+
+    s = ref_offsets[3000+i]
+    e = ref_offsets[3001+i]
+
+    old_c = ref_c[s:e]
+
+    assert np.array_equal(c, old_c)
+
+    errors.append(
+        np.abs(x - ref_x[s:e, :73])
+    )
+
+    candidate_matches.append(True)
+
+error = np.concatenate(errors)
+
+print("\n=== Corrected feature parity ===")
+print("Candidate matches:", sum(candidate_matches), "/ 16")
+print("Feature MAE:", float(error.mean()))
+print("Max error:", float(error.max()))
+print("Lexical MAE:", float(error[:, 29:45].mean()))
+
+assert error.mean() < 1e-4
+assert error[:, 29:45].mean() < 1e-5
+
+del a, errors, error
+gc.collect()
+
+print("\nBase 73 features: PASS")
+
+
+
+
+# Original Untitled.ipynb cell 205
+import ast
+import numpy as np
+import gc
+
+CAT_OUT = (
+    ROOT / "DATA304_final_pipeline_private"
+    / "category"
+)
+
+REC_CAT_OUT = ROOT / "DATA304_category_recovery_private"
+
+# 1. 저장된 Category 확률 재사용
+cat_product = np.load(
+    REC_CAT_OUT / "CAT02.npy",
+    mmap_mode="r"
+)
+
+cat_validation = np.load(
+    REC_CAT_OUT / "CAT01.npy",
+    mmap_mode="r"
+)[3000:]
+
+cat_test = np.load(
+    CAT_OUT / "test_probabilities.npy",
+    mmap_mode="r"
+)
+
+assert cat_product.shape == (50000, 500)
+assert cat_validation.shape == (1000, 500)
+assert cat_test.shape == (19858, 500)
+
+for name, arr in [
+    ("Product", cat_product),
+    ("Validation", cat_validation),
+    ("Test", cat_test)
+]:
+    assert np.isfinite(arr).all()
+    assert np.allclose(arr.sum(1), 1, atol=1e-4)
+    print(name, arr.shape, "PASS")
+
+# 2. 기존 Category 계층 구성 코드 복구
+# 원본 노트북에서 관련 정의만 확인
+for i, cell in enumerate(old_nb["cells"][:64]):
+
+    if cell.get("cell_type") != "code":
+        continue
+
+    source = "".join(cell["source"])
+
+    if any(k in source for k in [
+        "cat_product_levels",
+        "cat_validation_levels",
+        "cat_test_levels"
+    ]):
+        print(f"\n=== Category source: Cell {i} ===")
+
+        tree = ast.parse(source)
+
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                print(ast.get_source_segment(source, node))
+
+            elif isinstance(node, ast.Assign):
+                code = ast.get_source_segment(source, node)
+
+                if "levels" in code:
+                    print(code)
+
+print("\nCategory probability recovery: PASS")
+
+
+
+
+# Original Untitled.ipynb cell 206
+import ast
+import re
+import gc
+import time
+import numpy as np
+import lightgbm as lgb
+
+from tqdm.auto import tqdm
+from pathlib import Path
+
+start = time.time()
+
+OUT_E05 = ROOT / "DATA304_E05_submission"
+V4_TEST_OUT = OUT_E05 / "v4_batches"
+V4_TEST_OUT.mkdir(parents=True, exist_ok=True)
+
+# ==========================================
+# 1. Category 계층 복구
+# ==========================================
+
+source = "".join(old_nb["cells"][61]["source"])
+exec(compile(source, "category_recovery", "exec"))
+
+cat_validation_levels = [
+    cat_validation @ m for m in category_maps
+]
+
+cat_test_levels = [
+    cat_test @ m for m in category_maps
+]
+
+assert len(category_maps) == 3
+
+print("Category hierarchy: READY")
+
+# ==========================================
+# 2. E5 Feature 생성 함수
+# ==========================================
+
+E05_KEYS = ["E5", "E5M", "EF2", "EH03", "EH05"]
+
+e05_weights = np.array(
+    [0.0, 0.07, 0.42, 0.30, 0.0],
+    dtype=np.float32
+)
+
+def build_e05_features(c, x_base, scores):
+
+    z_list = []
+    rank_list = []
+
+    for key in E05_KEYS:
+
+        z = row_zscore(
+            scores[key][None, :]
+        )[0]
+
+        order = np.argsort(
+            -z, kind="stable"
+        )
+
+        ranks = np.empty(
+            len(z), dtype=np.int32
+        )
+
+        ranks[order] = np.arange(
+            1, len(z) + 1
+        )
+
+        z_list.append(z[c])
+        rank_list.append(ranks[c])
+
+    Z = np.stack(z_list, axis=1)
+    R = np.stack(rank_list, axis=1)
+    RR = 1.0 / R
+
+    stats = np.column_stack([
+        (R <= 10).sum(axis=1),
+        (R <= 20).sum(axis=1),
+        (R <= 50).sum(axis=1),
+        (R <= 100).sum(axis=1),
+        (R <= 200).sum(axis=1),
+        Z.mean(axis=1),
+        Z.max(axis=1),
+        Z.min(axis=1),
+        Z.std(axis=1),
+        (
+            Z @ e05_weights
+            + 0.105 * x_base[:, 0]
+            + 0.105 * x_base[:, 18]
+        )
+    ])
+
+    return np.concatenate(
+        [Z, R, RR, stats],
+        axis=1
+    ).astype(np.float32)
+
+
+# ==========================================
+# 3. 전체 106개 Feature 생성
+# ==========================================
+
+def build_v4_test_features(
+    a, e5_scores, i, split
+):
+
+    if split == "validation":
+
+        query = validation_texts[i]
+        group = validation_groups[i]
+
+        q = cat_validation[i]
+
+        q_levels = [
+            v[i] for v in cat_validation_levels
+        ]
+
+    else:
+
+        query = test_texts[i]
+        group = test_groups[i]
+
+        q = cat_test[i]
+
+        q_levels = [
+            v[i] for v in cat_test_levels
+        ]
+
+    c, x73 = make_retrieval_features(
+        a, query, group
+    )
+
+    x8 = make_category_features(
+        c, q, q_levels
+    )
+
+    x81 = np.column_stack([x73, x8])
+
+    x25 = build_e05_features(
+        c, x81, e5_scores
+    )
+
+    x106 = np.column_stack(
+        [x81, x25]
+    ).astype(np.float32)
+
+    assert x106.shape == (len(c), 106)
+    assert np.isfinite(x106).all()
+
+    return c, x106
+
+
+# ==========================================
+# 4. V4_02 모델 로드
+# ==========================================
+
+model_path = (
+    ROOT / "DATA304_E5_v1_private"
+    / "ltr_v2/models_v4/V4_02.txt"
+)
+
+assert model_path.exists(), model_path
+
+v4_test_model = lgb.Booster(
+    model_file=str(model_path)
+)
+
+assert v4_test_model.num_feature() == 106
+
+print("V4_02 model: READY")
+
+# ==========================================
+# 5. 자동 재현 검증
+# ==========================================
+
+a_val = retrieve_batch(
+    0, 32, "validation"
+)
+
+e5_val = e05_retrieve_batch(
+    0, 32, "validation"
+)
+
+errors = []
+category_errors = []
+e5_errors = []
+
+for i in range(32):
+
+    c, x106 = build_v4_test_features(
+        a_val[i],
+        {k: v[i] for k, v in e5_val.items()},
+        i,
+        "validation"
+    )
+
+    s = ref_offsets[3000+i]
+    e = ref_offsets[3001+i]
+
+    assert np.array_equal(
+        c, ref_c[s:e]
+    )
+
+    err = np.abs(
+        x106 - ref_x[s:e]
+    )
+
+    errors.append(err)
+    category_errors.append(err[:, 73:81])
+    e5_errors.append(err[:, 81:106])
+
+mae = np.concatenate(errors).mean()
+cat_mae = np.concatenate(category_errors).mean()
+e5_mae = np.concatenate(e5_errors).mean()
+
+print("\n=== V4 feature parity ===")
+print("Total MAE:", float(mae))
+print("Category MAE:", float(cat_mae))
+print("E5 MAE:", float(e5_mae))
+
+assert mae < 1e-4
+assert cat_mae < 1e-5
+assert e5_mae < 1e-4
+
+print("V4 feature parity: PASS")
+
+del a_val, e5_val, errors
+del category_errors, e5_errors
+gc.collect()
+
+# ==========================================
+# 6. Test Category 모델 일치 확인
+# ==========================================
+
+# 기존 Test 확률이 복구된 CAT01 모델과
+# 동일한 모델에서 생성됐는지 확인
+
+import joblib
+from scipy.special import softmax
+
+cat_bundle = joblib.load(
+    REC_CAT_OUT / "CAT01.joblib"
+)
+
+# 저장 형식에 따라 분류기와 벡터라이저 탐색
+if isinstance(cat_bundle, dict):
+
+    cat_vectorizer = next(
+        (
+            v for v in cat_bundle.values()
+            if hasattr(v, "vocabulary_")
+            and hasattr(v, "transform")
+        ),
+        None
+    )
+
+    cat_classifier = next(
+        (
+            v for v in cat_bundle.values()
+            if hasattr(v, "decision_function")
+        ),
+        None
+    )
+
+elif isinstance(cat_bundle, (tuple, list)):
+
+    cat_vectorizer = next(
+        (
+            v for v in cat_bundle
+            if hasattr(v, "vocabulary_")
+            and hasattr(v, "transform")
+        ),
+        None
+    )
+
+    cat_classifier = next(
+        (
+            v for v in cat_bundle
+            if hasattr(v, "decision_function")
+        ),
+        None
+    )
+
+else:
+
+    cat_vectorizer = None
+    cat_classifier = None
+
+assert cat_vectorizer is not None, (
+    "CAT01 vectorizer recovery required"
+)
+
+assert cat_classifier is not None, (
+    "CAT01 classifier recovery required"
+)
+
+check_prob = softmax(
+    cat_classifier.decision_function(
+        cat_vectorizer.transform(test_texts[:32])
+    ),
+    axis=1
+)
+
+cat_test_mae = np.abs(
+    check_prob - cat_test[:32]
+).mean()
+
+print("Test category MAE:", float(cat_test_mae))
+
+assert cat_test_mae < 1e-5, (
+    "Saved test category probabilities mismatch"
+)
+
+del cat_bundle, cat_vectorizer, cat_classifier
+gc.collect()
+
+print("Test category parity: PASS")
+
+# ==========================================
+# 7. 전체 Test Retrieval + V4 예측
+# ==========================================
+
+BATCH = 32
+
+for s in tqdm(
+    range(0, N_TEST, BATCH),
+    desc="V4 Test inference"
+):
+
+    e = min(s + BATCH, N_TEST)
+
+    save_path = (
+        V4_TEST_OUT / f"batch_{s:05d}.npz"
+    )
+
+    if save_path.exists():
+
+        with np.load(
+            save_path,
+            allow_pickle=False
+        ) as saved:
+
+            assert saved["top_ids"].shape == (
+                e-s, 200
+            )
+
+        continue
+
+    a = retrieve_batch(s, e, "test")
+
+    e5_batch = e05_retrieve_batch(
+        s, e, "test"
+    )
+
+    batch_ids = []
+    batch_ltr = []
+    batch_hybrid = []
+    batch_features = []
+
+    for j in range(e-s):
+
+        i = s+j
+
+        c, x106 = build_v4_test_features(
+            a[j],
+            {
+                k: v[j]
+                for k, v in e5_batch.items()
+            },
+            i,
+            "test"
+        )
+
+        pred = v4_test_model.predict(x106)
+
+        batch_ids.append(c)
+        batch_ltr.append(pred)
+        batch_hybrid.append(x106[:, 105])
+        batch_features.append(x106)
+
+    # 후보군 전체를 저장해 기존 V4 fusion
+    # 설정을 정확히 적용할 수 있도록 함
+
+    sizes = np.array([
+        len(c) for c in batch_ids
+    ])
+
+    offsets = np.r_[
+        0, np.cumsum(sizes)
+    ]
+
+    # 임시 순위: LTR 단독
+    # 최종 hybrid 순위는 다음 단계에서 적용
+    top_ids = np.stack([
+        c[np.argsort(-p, kind="stable")[:200]]
+        for c, p in zip(batch_ids, batch_ltr)
+    ])
+
+    tmp = save_path.with_suffix(".tmp.npz")
+
+    np.savez(
+        tmp,
+        top_ids=top_ids,
+        candidates=np.concatenate(batch_ids),
+        ltr=np.concatenate(batch_ltr),
+        hybrid=np.concatenate(batch_hybrid),
+        features=np.concatenate(batch_features),
+        offsets=offsets
+    )
+
+    tmp.replace(save_path)
+
+    del a, e5_batch
+    del batch_ids, batch_ltr
+    del batch_hybrid, batch_features
+
+print("\nV4 Test inference: DONE")
+print("Saved batches:", len(list(V4_TEST_OUT.glob("batch_*.npz"))))
+print("Elapsed minutes:", round((time.time()-start)/60, 2))
+print("Output:", V4_TEST_OUT)
+
+
+
+
+# Original Untitled.ipynb cell 208
+import ast
+import json
+import numpy as np
+
+nb_e05 = json.loads(
+    (ROOT / "Untitled.ipynb").read_text(
+        encoding="utf-8"
+    )
+)
+
+# 1. 원본 정규화 함수 복구
+found = False
+
+for cell in nb_e05["cells"][:190]:
+
+    if cell.get("cell_type") != "code":
+        continue
+
+    try:
+        tree = ast.parse("".join(cell["source"]))
+    except SyntaxError:
+        continue
+
+    for node in tree.body:
+
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "row_zscore"
+        ):
+            exec(
+                compile(
+                    ast.Module(
+                        body=[node],
+                        type_ignores=[]
+                    ),
+                    "original_zscore",
+                    "exec"
+                )
+            )
+
+            found = True
+            break
+
+    if found:
+        break
+
+# 원본 함수가 없으면 기존 정규화 함수 사용
+if not found:
+    row_zscore = standard_scores
+    print("Using standard_scores fallback")
+else:
+    print("Original row_zscore: RECOVERED")
+
+# 2. 이전 코드 수정
+code = In[84].replace(
+    "assert v4_test_model.num_feature() == 106",
+    "assert v4_test_model.num_feature() == 96"
+).replace(
+    "pred = v4_test_model.predict(x106)",
+    "pred = v4_test_model.predict(x106[:, :96])"
+)
+
+# 3. 중단된 검증 단계부터 재개
+marker = "# 5. 자동 재현 검증"
+
+assert marker in code
+assert callable(row_zscore)
+assert v4_test_model.num_feature() == 96
+
+print("Resuming V4 inference pipeline")
+
+exec(
+    compile(
+        code[code.index(marker):],
+        "v4_resume",
+        "exec"
+    )
+)
+
+
+
+
+# Original Untitled.ipynb cell 210
+import numpy as np
+
+# 기존 오차 위치 확인
+column_mae = np.concatenate(errors).mean(axis=0)
+
+print("Problem column:", int(column_mae.argmax()))
+print("Column MAE:", float(column_mae.max()))
+
+# 기존 함수 보존
+if "build_e05_features_original" not in globals():
+    build_e05_features_original = build_e05_features
+
+def build_e05_features(c, x_base, scores):
+
+    x = build_e05_features_original(
+        c, x_base, scores
+    ).copy()
+
+    # 정규화 이전 원본 점수로 순위 계산
+    for j, key in enumerate(E05_KEYS):
+
+        raw = scores[key]
+
+        order = np.argsort(
+            -raw, kind="stable"
+        )
+
+        ranks = np.empty(
+            len(raw), dtype=np.int32
+        )
+
+        ranks[order] = np.arange(
+            1, len(raw) + 1
+        )
+
+        x[:, 5+j] = ranks[c]
+        x[:, 10+j] = 1.0 / ranks[c]
+
+    # 순위 기반 agreement feature 갱신
+    R = x[:, 5:10]
+
+    for j, k in enumerate(
+        [10, 20, 50, 100, 200]
+    ):
+        x[:, 15+j] = (R <= k).sum(axis=1)
+
+    return x
+
+# 기존에 계산된 Validation 점수 재사용
+new_errors = []
+
+for i in range(32):
+
+    c, x106 = build_v4_test_features(
+        a_val[i],
+        {k: v[i] for k, v in e5_val.items()},
+        i,
+        "validation"
+    )
+
+    s = ref_offsets[3000+i]
+    e = ref_offsets[3001+i]
+
+    assert np.array_equal(c, ref_c[s:e])
+
+    new_errors.append(
+        np.abs(x106 - ref_x[s:e])
+    )
+
+err = np.concatenate(new_errors)
+
+new_mae = float(err.mean())
+new_e5_mae = float(err[:, 81:106].mean())
+
+print("\n=== Corrected parity ===")
+print("Total MAE:", new_mae)
+print("E5 MAE:", new_e5_mae)
+print("Max column MAE:", err.mean(axis=0).max())
+
+if (
+    new_mae < 1e-4
+    and new_e5_mae < 1e-4
+    and err[:, 73:81].mean() < 1e-5
+):
+    print("V4 feature parity: PASS")
+
+    # 검증 완료 지점 이후부터 자동 실행
+    marker = "# 6. Test Category 모델 일치 확인"
+
+    assert marker in code
+
+    exec(
+        compile(
+            code[code.index(marker):],
+            "v4_test_resume",
+            "exec"
+        )
+    )
+
+else:
+    build_e05_features = build_e05_features_original
+
+    print("Rank parity unresolved")
+    print("Column MAE:", err.mean(axis=0))
+
+
+
+
+# Original Untitled.ipynb cell 211
+import numpy as np
+
+# 기존 Feature 생성 방식 유지
+build_e05_features = build_e05_features_original
+
+pred_errors = []
+top100_matches = []
+top200_matches = []
+exact_matches = []
+
+for i in range(32):
+
+    c, x106 = build_v4_test_features(
+        a_val[i],
+        {k: v[i] for k, v in e5_val.items()},
+        i,
+        "validation"
+    )
+
+    s = ref_offsets[3000+i]
+    e = ref_offsets[3001+i]
+
+    assert np.array_equal(c, ref_c[s:e])
+
+    # 기존 Feature 기반 예측
+    p_ref = v4_test_model.predict(
+        ref_x[s:e, :96]
+    )
+
+    # 복구된 Feature 기반 예측
+    p_new = v4_test_model.predict(
+        x106[:, :96]
+    )
+
+    pred_errors.append(
+        np.abs(p_ref - p_new)
+    )
+
+    r_ref = np.argsort(-p_ref, kind="stable")
+    r_new = np.argsort(-p_new, kind="stable")
+
+    top100_matches.append(
+        np.array_equal(r_ref[:100], r_new[:100])
+    )
+
+    top200_matches.append(
+        np.array_equal(r_ref[:200], r_new[:200])
+    )
+
+    exact_matches.append(
+        np.array_equal(p_ref, p_new)
+    )
+
+pred_errors = np.concatenate(pred_errors)
+
+print("=== V4 prediction parity ===")
+print("Prediction MAE:", pred_errors.mean())
+print("Prediction max error:", pred_errors.max())
+print("Exact predictions:", sum(exact_matches), "/ 32")
+print("Exact Top100:", sum(top100_matches), "/ 32")
+print("Exact Top200:", sum(top200_matches), "/ 32")
+
+# 모델 출력이 동일하면 자동 재개
+if np.all(pred_errors == 0):
+
+    print("\nV4 prediction parity: PASS")
+    print("Starting test inference pipeline")
+
+    marker = "# 6. Test Category 모델 일치 확인"
+
+    assert marker in code
+
+    exec(
+        compile(
+            code[code.index(marker):],
+            "v4_test_resume",
+            "exec"
+        )
+    )
+
+else:
+
+    print("\nPrediction mismatch: STOP")
+
+
+
+
+# Original Untitled.ipynb cell 212
+import numpy as np
+
+build_e05_features = build_e05_features_original
+
+ks = [10, 75, 100, 200]
+overlaps = {k: [] for k in ks}
+
+hits_ref = []
+hits_new = []
+
+for i in range(32):
+
+    c, x106 = build_v4_test_features(
+        a_val[i],
+        {k: v[i] for k, v in e5_val.items()},
+        i,
+        "validation"
+    )
+
+    s = ref_offsets[3000+i]
+    e = ref_offsets[3001+i]
+
+    assert np.array_equal(c, ref_c[s:e])
+
+    p_ref = v4_test_model.predict(
+        ref_x[s:e, :96]
+    )
+
+    p_new = v4_test_model.predict(
+        x106[:, :96]
+    )
+
+    r_ref = c[np.argsort(-p_ref, kind="stable")]
+    r_new = c[np.argsort(-p_new, kind="stable")]
+
+    for k in ks:
+        overlaps[k].append(
+            len(np.intersect1d(
+                r_ref[:k], r_new[:k]
+            )) / k
+        )
+
+    target = int(val_targets_v5[i])
+
+    hits_ref.append(target in r_ref[:10])
+    hits_new.append(target in r_new[:10])
+
+print("=== Practical ranking parity ===")
+
+for k in ks:
+    print(
+        f"Top{k} overlap:",
+        round(np.mean(overlaps[k]), 6)
+    )
+
+print("Reference R@10:", np.mean(hits_ref))
+print("Recovered R@10:", np.mean(hits_new))
+print("Changed hits:", np.sum(
+    np.asarray(hits_ref) != np.asarray(hits_new)
+))
+
+passed = (
+    np.mean(overlaps[10]) >= 0.99
+    and np.mean(overlaps[75]) >= 0.999
+    and np.mean(overlaps[100]) >= 0.999
+    and np.mean(overlaps[200]) >= 0.999
+    and np.array_equal(hits_ref, hits_new)
+)
+
+if passed:
+
+    print("\nPractical ranking parity: PASS")
+    print("Starting Test inference")
+
+    marker = "# 6. Test Category 모델 일치 확인"
+
+    assert marker in code
+
+    exec(
+        compile(
+            code[code.index(marker):],
+            "v4_test_resume",
+            "exec"
+        )
+    )
+
+else:
+
+    print("\nRanking parity: STOP")
+
+
+
+
+# Original Untitled.ipynb cell 213
+import numpy as np
+import time
+import gc
+import torch
+
+from tqdm.auto import tqdm
+
+start = time.time()
+
+CE_OUT_E05 = OUT_E05 / "ce_batches"
+CE_OUT_E05.mkdir(parents=True, exist_ok=True)
+
+def z1(x):
+    x = np.asarray(x, dtype=np.float64)
+    return (x - x.mean()) / (x.std() + 1e-8)
+
+def hybrid_v4(ltr, hybrid):
+    return 0.5 * z1(ltr) + 0.5 * z1(hybrid)
+
+# 1. 기존 Hybrid 순위 재현 검증
+matches = []
+
+for i in range(1000):
+
+    s = val_offsets_v5[i]
+    e = val_offsets_v5[i+1]
+
+    c = val_candidates_v5[s:e]
+
+    score = hybrid_v4(
+        predictions_v4["V4_02"][s:e],
+        new_hybrid_v4[s:e]
+    )
+
+    order = np.argsort(
+        -score, kind="stable"
+    )[:200]
+
+    matches.append(
+        np.array_equal(
+            c[order],
+            rankings_v4["V4_02"][i]
+        )
+    )
+
+print("Hybrid parity:", sum(matches), "/ 1000")
+
+assert np.mean(matches) >= 0.999, (
+    "Original hybrid configuration mismatch"
+)
+
+# 2. Test 후보 생성
+top_ids = []
+top_scores = []
+
+files = sorted(V4_TEST_OUT.glob("batch_*.npz"))
+
+assert len(files) == (N_TEST + 31) // 32
+
+for path in files:
+
+    with np.load(path, allow_pickle=False) as d:
+
+        offsets = d["offsets"]
+        candidates = d["candidates"]
+        ltr = d["ltr"]
+        hybrid = d["hybrid"]
+
+        for j in range(len(offsets)-1):
+
+            s, e = offsets[j:j+2]
+
+            score = hybrid_v4(
+                ltr[s:e], hybrid[s:e]
+            )
+
+            order = np.argsort(
+                -score, kind="stable"
+            )[:200]
+
+            top_ids.append(
+                candidates[s:e][order]
+            )
+
+            top_scores.append(
+                score[order]
+            )
+
+test_v4_ids = np.asarray(
+    top_ids, dtype=np.int32
+)
+
+test_v4_scores = np.asarray(
+    top_scores, dtype=np.float64
+)
+
+assert test_v4_ids.shape == (19858, 200)
+
+np.save(
+    OUT_E05 / "v4_hybrid_ids.npy",
+    test_v4_ids
+)
+
+np.save(
+    OUT_E05 / "v4_hybrid_scores.npy",
+    test_v4_scores
+)
+
+print("Test hybrid candidates: READY")
+
+# 3. CE 모델 및 전처리 확인
+assert ce_validation_texts == [
+    " ".join(reviews_original(train[int(i)]))
+    for i in vi
+]
+
+ce_test_texts = [
+    " ".join(reviews_original(row))
+    for row in test_queries
+]
+
+assert len(ce_test_texts) == N_TEST
+
+# CE_V3_03 기존 점수 재현
+check_ids = candidate_array_v6[-1000:][:4]
+
+check_logits = ce_inference_v4(
+    [
+        ce_validation_texts[i]
+        for i in range(4)
+        for _ in range(100)
+    ],
+    check_ids.reshape(-1),
+    batch_size=16
+).reshape(4, 100)
+
+ce_error = np.abs(
+    check_logits -
+    ce_logits_v6[-1000:][:4]
+).mean()
+
+print("CE checkpoint parity MAE:", ce_error)
+
+assert ce_error < 0.005
+
+# 4. CE 전체 Test 추론
+gc.collect()
+torch.cuda.empty_cache()
+
+ce_model.eval()
+
+CE_BATCH = 50
+
+for s in tqdm(
+    range(0, N_TEST, CE_BATCH),
+    desc="CE_V3_03 Test inference"
+):
+
+    e = min(s + CE_BATCH, N_TEST)
+
+    path = CE_OUT_E05 / f"ce_{s:05d}.npz"
+
+    ids = test_v4_ids[s:e, :100]
+
+    if path.exists():
+
+        with np.load(path, allow_pickle=False) as d:
+
+            assert np.array_equal(
+                d["ids"], ids
+            )
+
+            assert d["logits"].shape == ids.shape
+            assert np.isfinite(d["logits"]).all()
+
+        continue
+
+    queries = [
+        ce_test_texts[i]
+        for i in range(s, e)
+        for _ in range(100)
+    ]
+
+    logits = ce_inference_v4(
+        queries,
+        ids.reshape(-1),
+        batch_size=16
+    ).reshape(e-s, 100)
+
+    assert np.isfinite(logits).all()
+
+    tmp = path.with_suffix(".tmp.npz")
+
+    np.savez(
+        tmp,
+        ids=ids,
+        logits=logits
+    )
+
+    tmp.replace(path)
+
+# 5. CE 결과 통합
+parts = []
+
+for s in range(0, N_TEST, CE_BATCH):
+
+    with np.load(
+        CE_OUT_E05 / f"ce_{s:05d}.npz",
+        allow_pickle=False
+    ) as d:
+
+        parts.append(d["logits"])
+
+test_ce_logits = np.concatenate(parts)
+
+assert test_ce_logits.shape == (19858, 100)
+
+np.save(
+    OUT_E05 / "test_ce_logits.npy",
+    test_ce_logits
+)
+
+print("\nCE Test inference: DONE")
+print("Shape:", test_ce_logits.shape)
+print("Elapsed minutes:", (time.time()-start)/60)import numpy as np
+import time
+import gc
+import torch
+
+from tqdm.auto import tqdm
+
+start = time.time()
+
+CE_OUT_E05 = OUT_E05 / "ce_batches"
+CE_OUT_E05.mkdir(parents=True, exist_ok=True)
+
+def z1(x):
+    x = np.asarray(x, dtype=np.float64)
+    return (x - x.mean()) / (x.std() + 1e-8)
+
+def hybrid_v4(ltr, hybrid):
+    return 0.5 * z1(ltr) + 0.5 * z1(hybrid)
+
+# 1. 기존 Hybrid 순위 재현 검증
+matches = []
+
+for i in range(1000):
+
+    s = val_offsets_v5[i]
+    e = val_offsets_v5[i+1]
+
+    c = val_candidates_v5[s:e]
+
+    score = hybrid_v4(
+        predictions_v4["V4_02"][s:e],
+        new_hybrid_v4[s:e]
+    )
+
+    order = np.argsort(
+        -score, kind="stable"
+    )[:200]
+
+    matches.append(
+        np.array_equal(
+            c[order],
+            rankings_v4["V4_02"][i]
+        )
+    )
+
+print("Hybrid parity:", sum(matches), "/ 1000")
+
+assert np.mean(matches) >= 0.999, (
+    "Original hybrid configuration mismatch"
+)
+
+# 2. Test 후보 생성
+top_ids = []
+top_scores = []
+
+files = sorted(V4_TEST_OUT.glob("batch_*.npz"))
+
+assert len(files) == (N_TEST + 31) // 32
+
+for path in files:
+
+    with np.load(path, allow_pickle=False) as d:
+
+        offsets = d["offsets"]
+        candidates = d["candidates"]
+        ltr = d["ltr"]
+        hybrid = d["hybrid"]
+
+        for j in range(len(offsets)-1):
+
+            s, e = offsets[j:j+2]
+
+            score = hybrid_v4(
+                ltr[s:e], hybrid[s:e]
+            )
+
+            order = np.argsort(
+                -score, kind="stable"
+            )[:200]
+
+            top_ids.append(
+                candidates[s:e][order]
+            )
+
+            top_scores.append(
+                score[order]
+            )
+
+test_v4_ids = np.asarray(
+    top_ids, dtype=np.int32
+)
+
+test_v4_scores = np.asarray(
+    top_scores, dtype=np.float64
+)
+
+assert test_v4_ids.shape == (19858, 200)
+
+np.save(
+    OUT_E05 / "v4_hybrid_ids.npy",
+    test_v4_ids
+)
+
+np.save(
+    OUT_E05 / "v4_hybrid_scores.npy",
+    test_v4_scores
+)
+
+print("Test hybrid candidates: READY")
+
+# 3. CE 모델 및 전처리 확인
+assert ce_validation_texts == [
+    " ".join(reviews_original(train[int(i)]))
+    for i in vi
+]
+
+ce_test_texts = [
+    " ".join(reviews_original(row))
+    for row in test_queries
+]
+
+assert len(ce_test_texts) == N_TEST
+
+# CE_V3_03 기존 점수 재현
+check_ids = candidate_array_v6[-1000:][:4]
+
+check_logits = ce_inference_v4(
+    [
+        ce_validation_texts[i]
+        for i in range(4)
+        for _ in range(100)
+    ],
+    check_ids.reshape(-1),
+    batch_size=16
+).reshape(4, 100)
+
+ce_error = np.abs(
+    check_logits -
+    ce_logits_v6[-1000:][:4]
+).mean()
+
+print("CE checkpoint parity MAE:", ce_error)
+
+assert ce_error < 0.005
+
+# 4. CE 전체 Test 추론
+gc.collect()
+torch.cuda.empty_cache()
+
+ce_model.eval()
+
+CE_BATCH = 50
+
+for s in tqdm(
+    range(0, N_TEST, CE_BATCH),
+    desc="CE_V3_03 Test inference"
+):
+
+    e = min(s + CE_BATCH, N_TEST)
+
+    path = CE_OUT_E05 / f"ce_{s:05d}.npz"
+
+    ids = test_v4_ids[s:e, :100]
+
+    if path.exists():
+
+        with np.load(path, allow_pickle=False) as d:
+
+            assert np.array_equal(
+                d["ids"], ids
+            )
+
+            assert d["logits"].shape == ids.shape
+            assert np.isfinite(d["logits"]).all()
+
+        continue
+
+    queries = [
+        ce_test_texts[i]
+        for i in range(s, e)
+        for _ in range(100)
+    ]
+
+    logits = ce_inference_v4(
+        queries,
+        ids.reshape(-1),
+        batch_size=16
+    ).reshape(e-s, 100)
+
+    assert np.isfinite(logits).all()
+
+    tmp = path.with_suffix(".tmp.npz")
+
+    np.savez(
+        tmp,
+        ids=ids,
+        logits=logits
+    )
+
+    tmp.replace(path)
+
+# 5. CE 결과 통합
+parts = []
+
+for s in range(0, N_TEST, CE_BATCH):
+
+    with np.load(
+        CE_OUT_E05 / f"ce_{s:05d}.npz",
+        allow_pickle=False
+    ) as d:
+
+        parts.append(d["logits"])
+
+test_ce_logits = np.concatenate(parts)
+
+assert test_ce_logits.shape == (19858, 100)
+
+np.save(
+    OUT_E05 / "test_ce_logits.npy",
+    test_ce_logits
+)
+
+print("\nCE Test inference: DONE")
+print("Shape:", test_ce_logits.shape)
+print("Elapsed minutes:", (time.time()-start)/60)
+
+

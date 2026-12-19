@@ -1,0 +1,615 @@
+# Historical notebook source excerpts (not standalone executable scripts)
+
+
+# Original Untitled.ipynb cell 221
+import ast
+import json
+import numpy as np
+import lightgbm as lgb
+import pandas as pd
+
+from pathlib import Path
+
+ROOT = Path("/home/ec2-user/SageMaker")
+OUT_E05 = ROOT / "DATA304_E05_submission"
+V6_OUT = ROOT / "DATA304_LTR_V6_private"
+N_TEST = 19858
+
+# 1. 기존 추론 결과 로드
+test_v4_ids = np.load(
+    OUT_E05 / "v4_hybrid_ids.npy"
+)
+
+test_v4_scores = np.load(
+    OUT_E05 / "v4_hybrid_scores.npy"
+)
+
+test_ce_logits = np.load(
+    OUT_E05 / "test_ce_logits.npy"
+)
+
+assert test_v4_ids.shape == (N_TEST, 200)
+assert test_v4_scores.shape == (N_TEST, 200)
+assert test_ce_logits.shape == (N_TEST, 100)
+assert np.isfinite(test_ce_logits).all()
+
+print("CE Test results: PASS")
+
+# 2. V6 모델 로드
+v6_columns = {
+    "V6_02": list(range(106)) + list(range(156, 168)),
+    "V6_03": list(range(168)),
+    "V6_04": list(range(171))
+}
+
+v6_models = {}
+
+for key, cols in v6_columns.items():
+
+    model = lgb.Booster(
+        model_file=str(
+            V6_OUT / "models" / f"{key}.txt"
+        )
+    )
+
+    assert model.num_feature() == len(cols)
+
+    v6_models[key] = model
+
+    print(key, model.num_feature(), "PASS")
+
+# 3. 원본 함수 복구
+nb = json.loads(
+    (ROOT / "Untitled.ipynb").read_text(
+        encoding="utf-8"
+    )
+)
+
+required_functions = {
+    "v5_pair_features",
+    "make_ce_features_v6",
+    "normalize_ensemble_v6"
+}
+
+recovered = set()
+
+for cell in nb["cells"][:187]:
+
+    if cell.get("cell_type") != "code":
+        continue
+
+    try:
+        tree = ast.parse("".join(cell["source"]))
+    except SyntaxError:
+        continue
+
+    for node in tree.body:
+
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name in required_functions
+        ):
+
+            exec(
+                compile(
+                    ast.Module(
+                        body=[node],
+                        type_ignores=[]
+                    ),
+                    "original_functions",
+                    "exec"
+                ),
+                globals()
+            )
+
+            recovered.add(node.name)
+
+assert recovered == required_functions
+
+print("\nOriginal functions: PASS")
+
+# 4. 속성 Feature 초기화 코드 확인
+keywords = [
+    "v5_product_attrs",
+    "v5_query_attrs",
+    "v5_individual_attrs",
+    "v5_field_attrs",
+    "v5_default_idf",
+    "v5_idf",
+    "def v5_match",
+    "def v5_ratio"
+]
+
+for i in range(150, min(157, len(nb["cells"]))):
+
+    source = "".join(nb["cells"][i]["source"])
+
+    if any(k in source for k in keywords):
+
+        print(f"\n=== Original Cell {i} ===")
+        print(source)
+
+print("\n=== Final inference preparation: DONE ===")
+
+
+
+
+# Original Untitled.ipynb cell 222
+import ast
+import json
+import gc
+import time
+import math
+import numpy as np
+import pandas as pd
+
+from pathlib import Path
+from collections import Counter, defaultdict
+from tqdm.auto import tqdm
+
+start = time.time()
+
+ROOT = Path("/home/ec2-user/SageMaker")
+OUT_E05 = ROOT / "DATA304_E05_submission"
+V4_TEST_OUT = OUT_E05 / "v4_batches"
+FINAL_OUT_E05 = OUT_E05 / "final_batches"
+
+FINAL_OUT_E05.mkdir(parents=True, exist_ok=True)
+
+N_TEST = 19858
+
+# 본인 학번 입력
+STUDENT_ID = input("Student ID: ").strip()
+assert STUDENT_ID.isdigit()
+
+# ==========================================
+# 1. 기존 V4 저장 파일 확인
+# ==========================================
+
+files = sorted(V4_TEST_OUT.glob("batch_*.npz"))
+
+assert len(files) == 621
+
+with np.load(files[0], allow_pickle=False) as d:
+
+    print("V4 saved arrays:")
+
+    for key in d.files:
+        print(key, d[key].shape)
+
+    feature_keys = [
+        k for k in d.files
+        if d[k].ndim == 2
+        and d[k].shape[1] == 106
+    ]
+
+assert len(feature_keys) == 1, (
+    "Saved 106-feature array missing or ambiguous"
+)
+
+FEATURE_KEY = feature_keys[0]
+
+print("Feature array:", FEATURE_KEY)
+
+# ==========================================
+# 2. 원본 속성 추출 함수 복구
+# ==========================================
+
+nb = json.loads(
+    (ROOT / "Untitled.ipynb").read_text(
+        encoding="utf-8"
+    )
+)
+
+V5_FIELDS = [
+    "title",
+    "store",
+    "features",
+    "description"
+]
+
+# 원본 정규표현식 및 추출 함수
+exec(
+    compile(
+        "".join(nb["cells"][153]["source"]),
+        "v5_original_extraction",
+        "exec"
+    ),
+    globals()
+)
+
+# v5_ratio, v5_match, v5_pair_features 복구
+tree = ast.parse(
+    "".join(nb["cells"][156]["source"])
+)
+
+for node in tree.body:
+
+    if (
+        isinstance(node, ast.FunctionDef)
+        and node.name in {
+            "v5_ratio",
+            "v5_match",
+            "v5_pair_features"
+        }
+    ):
+
+        exec(
+            compile(
+                ast.Module(
+                    body=[node],
+                    type_ignores=[]
+                ),
+                "v5_original_functions",
+                "exec"
+            ),
+            globals()
+        )
+
+# ==========================================
+# 3. 상품 속성 추출
+# ==========================================
+
+v5_product_fields = {
+    key: [
+        str(row.get(key) or "")
+        for row in cat
+    ]
+    for key in V5_FIELDS
+}
+
+if "v5_product_attrs" not in globals():
+
+    exec(
+        compile(
+            "".join(nb["cells"][154]["source"]),
+            "v5_product_attributes",
+            "exec"
+        ),
+        globals()
+    )
+
+assert len(v5_product_attrs) == 50000
+
+print("Product attributes: READY")
+
+# ==========================================
+# 4. Test 리뷰 속성 추출
+# ==========================================
+
+v5_query_attrs = []
+v5_individual_attrs = []
+
+for row in tqdm(
+    test_queries,
+    desc="Test review attributes"
+):
+
+    group = [
+        str(review or "")
+        for review in row["reviews"]
+    ]
+
+    assert len(group) == 5
+
+    individual = [
+        v5_extract(review)
+        for review in group
+    ]
+
+    merged = {
+        key: set().union(
+            *(x[key] for x in individual)
+        )
+        for key in individual[0]
+    }
+
+    v5_query_attrs.append(merged)
+    v5_individual_attrs.append(individual)
+
+assert len(v5_query_attrs) == N_TEST
+
+print("Test attributes: PASS")
+
+# ==========================================
+# 5. 최종 순위 계산 함수
+# ==========================================
+
+def minmax_e05(x):
+
+    x = np.asarray(x, dtype=np.float64)
+
+    return (
+        (x - x.min())
+        / (x.max() - x.min() + 1e-8)
+    )
+
+
+def base_ce_ranking(ids, scores, logits):
+
+    # 기존 CE_V3_03 Top75 재정렬
+    fused = (
+        0.75 * minmax_e05(scores[:75])
+        + 0.25 * minmax_e05(logits[:75])
+    )
+
+    order = np.argsort(
+        -fused, kind="stable"
+    )
+
+    return np.concatenate([
+        ids[:75][order],
+        ids[75:]
+    ])
+
+
+def rrf_e05(base, v6):
+
+    union = np.union1d(base, v6)
+
+    scores = np.zeros(
+        len(union),
+        dtype=np.float64
+    )
+
+    scores[np.searchsorted(union, base)] += (
+        0.5 / (30 + np.arange(1, len(base)+1))
+    )
+
+    scores[np.searchsorted(union, v6)] += (
+        0.5 / (30 + np.arange(1, len(v6)+1))
+    )
+
+    order = np.argsort(
+        -scores, kind="stable"
+    )
+
+    return union[order][:200]
+
+
+# ==========================================
+# 6. V6 Feature 생성 및 모델 예측
+# ==========================================
+
+cursor = 0
+
+for batch_no, path in enumerate(
+    tqdm(files, desc="Final E05 ranking")
+):
+
+    with np.load(path, allow_pickle=False) as d:
+
+        offsets = d["offsets"]
+        candidates = d["candidates"]
+        features = d[FEATURE_KEY]
+
+    n = len(offsets) - 1
+
+    s_batch = cursor
+    e_batch = cursor + n
+    cursor = e_batch
+
+    save_path = (
+        FINAL_OUT_E05
+        / f"final_{batch_no:05d}.npz"
+    )
+
+    # 완료된 배치는 재사용
+    if save_path.exists():
+
+        with np.load(
+            save_path,
+            allow_pickle=False
+        ) as d:
+
+            assert d["ranked"].shape == (n, 200)
+            assert int(d["start"]) == s_batch
+            assert np.array_equal(
+                d["candidate_ids"],
+                test_v4_ids[s_batch:e_batch, :100]
+            )
+
+        continue
+
+    X = np.empty(
+        (n, 100, 171),
+        dtype=np.float32
+    )
+
+    for j in range(n):
+
+        qi = s_batch + j
+
+        s, e = offsets[j:j+2]
+
+        c = candidates[s:e]
+        x = features[s:e]
+
+        ids = test_v4_ids[qi, :100]
+
+        # 상품 ID 기준으로 기존 Feature 정렬
+        lookup = {
+            int(pi): idx
+            for idx, pi in enumerate(c)
+        }
+
+        selected = np.asarray([
+            lookup[int(pi)]
+            for pi in ids
+        ])
+
+        assert np.array_equal(
+            c[selected], ids
+        )
+
+        X[j, :, :106] = x[selected]
+
+        # 추가 속성 Feature 50개
+        X[j, :, 106:156] = np.stack([
+            v5_pair_features(qi, int(pi))
+            for pi in ids
+        ])
+
+        # CE Feature 15개
+        X[j, :, 156:171] = (
+            make_ce_features_v6(
+                test_ce_logits[qi]
+            )
+        )
+
+    assert np.isfinite(X).all()
+
+    # V6 모델 3개 일괄 예측
+    flat = X.reshape(-1, 171)
+
+    predictions = []
+
+    for key in [
+        "V6_02",
+        "V6_03",
+        "V6_04"
+    ]:
+
+        pred = v6_models[key].predict(
+            flat[:, v6_columns[key]],
+            num_threads=4
+        ).reshape(n, 100)
+
+        predictions.append(
+            normalize_ensemble_v6(
+                pred, "zscore"
+            )
+        )
+
+    ensemble_scores = np.mean(
+        predictions,
+        axis=0
+    )
+
+    v6_order = np.argsort(
+        -ensemble_scores,
+        axis=1,
+        kind="stable"
+    )
+
+    ranked = np.empty(
+        (n, 200),
+        dtype=np.int32
+    )
+
+    for j in range(n):
+
+        qi = s_batch + j
+
+        base = base_ce_ranking(
+            test_v4_ids[qi],
+            test_v4_scores[qi],
+            test_ce_logits[qi]
+        )
+
+        v6 = test_v4_ids[
+            qi, :100
+        ][v6_order[j]]
+
+        ranked[j] = rrf_e05(base, v6)
+
+    tmp = save_path.with_suffix(".tmp.npz")
+
+    np.savez(
+        tmp,
+        start=s_batch,
+        ranked=ranked,
+        candidate_ids=test_v4_ids[
+            s_batch:e_batch, :100
+        ],
+        v6_scores=ensemble_scores
+    )
+
+    tmp.replace(save_path)
+
+assert cursor == N_TEST
+
+# ==========================================
+# 7. 최종 순위 통합
+# ==========================================
+
+parts = []
+
+for path in sorted(
+    FINAL_OUT_E05.glob("final_*.npz")
+):
+
+    with np.load(path, allow_pickle=False) as d:
+        parts.append(d["ranked"])
+
+final_ranked_e05 = np.concatenate(parts)
+
+assert final_ranked_e05.shape == (N_TEST, 200)
+
+final_top10_e05 = final_ranked_e05[:, :10]
+
+assert final_top10_e05.min() >= 0
+assert final_top10_e05.max() < len(cat)
+
+assert all(
+    len(np.unique(row)) == 10
+    for row in final_top10_e05
+)
+
+np.save(
+    OUT_E05 / "e05_final_top200.npy",
+    final_ranked_e05
+)
+
+np.save(
+    OUT_E05 / "e05_final_top10.npy",
+    final_top10_e05
+)
+
+# ==========================================
+# 8. Kaggle CSV 생성
+# ==========================================
+
+catalog_ids = np.asarray([
+    row["item_id"]
+    for row in cat
+])
+
+query_ids = [
+    row["query_id"]
+    for row in test_queries
+]
+
+submission = pd.DataFrame({
+    "query_id": query_ids
+})
+
+for j in range(10):
+
+    submission[f"item_id_{j+1}"] = (
+        catalog_ids[final_top10_e05[:, j]]
+    )
+
+assert submission.shape == (19858, 11)
+assert submission["query_id"].is_unique
+assert not submission.isna().any().any()
+
+csv_path = (
+    OUT_E05 / f"{STUDENT_ID}_final.csv"
+)
+
+submission.to_csv(
+    csv_path,
+    index=False
+)
+
+print("\n=== FINAL E05 SUBMISSION ===")
+print("Queries:", len(submission))
+print("Columns:", len(submission.columns))
+print("Unique Top10: PASS")
+print("Missing values: PASS")
+print("CSV:", csv_path)
+print("Elapsed minutes:", (time.time()-start)/60)
+print("SUBMISSION READY")
+
+

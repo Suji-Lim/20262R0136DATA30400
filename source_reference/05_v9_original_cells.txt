@@ -1,0 +1,2604 @@
+# Historical notebook source excerpts (not standalone executable scripts)
+
+
+# Original Untitled.ipynb cell 230
+
+import gc
+import json
+import time
+import inspect
+import hashlib
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+
+from pathlib import Path
+from tqdm.auto import tqdm
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+V6_OUT = ROOT / "DATA304_LTR_V6_private"
+V7_OUT = ROOT / "DATA304_LTR_V7_private"
+ROB_OUT = ROOT / "DATA304_RoBERTa_CE_private"
+CE_OUT = ROOT / "DATA304_LTR_V6_CE_recovery_private"
+
+MODEL_OUT = V7_OUT / "models"
+MODEL_OUT.mkdir(exist_ok=True)
+
+start = time.perf_counter()
+
+# ==========================================
+# 1. Load existing artifacts
+# ==========================================
+
+ids = np.load(V7_OUT / "candidate_ids.npy")
+targets = np.load(V7_OUT / "targets.npy")
+
+X6 = np.load(
+    V6_OUT / "features/X_v6.npy",
+    mmap_mode="r"
+)
+
+Y = np.load(
+    V6_OUT / "features/Y_v6.npy"
+)
+
+bert = np.load(
+    CE_OUT / "all_ce_logits.npy"
+)
+
+rob = np.load(
+    V7_OUT / "roberta_all_logits.npy"
+)
+
+base_e05 = np.load(
+    V6_OUT / "ensemble/best_ranked.npy"
+)
+
+base_rob = np.load(
+    ROB_OUT / "best_ranked.npy"
+)
+
+val_ids = ids[3000:]
+val_targets = targets[3000:]
+
+assert X6.shape == (400000, 171)
+assert ids.shape == (4000, 100)
+assert bert.shape == rob.shape == ids.shape
+assert Y.shape == (400000,)
+
+assert np.array_equal(
+    ids,
+    np.load(V6_OUT / "features/candidate_ids.npy")
+)
+
+assert np.array_equal(
+    ids,
+    np.load(CE_OUT / "candidate_ids.npy")
+)
+
+assert np.array_equal(
+    Y.reshape(4000, 100),
+    (ids == targets[:, None]).astype(int)
+)
+
+assert np.isfinite(bert).all()
+assert np.isfinite(rob).all()
+
+# ==========================================
+# 2. Shared feature generation
+# ==========================================
+
+def v7_zscore(a):
+
+    a = np.asarray(a, dtype=np.float64)
+
+    return (
+        (a - a.mean(axis=1, keepdims=True))
+        / (a.std(axis=1, keepdims=True) + 1e-8)
+    )
+
+
+def v7_minmax(a):
+
+    a = np.asarray(a, dtype=np.float64)
+
+    lo = a.min(axis=1, keepdims=True)
+    hi = a.max(axis=1, keepdims=True)
+
+    return (a - lo) / (hi - lo + 1e-8)
+
+
+def v7_ranks(a):
+
+    order = np.argsort(
+        -a, axis=1, kind="stable"
+    )
+
+    ranks = np.empty_like(order)
+
+    np.put_along_axis(
+        ranks,
+        order,
+        np.broadcast_to(
+            np.arange(1, a.shape[1]+1),
+            order.shape
+        ),
+        axis=1
+    )
+
+    return ranks
+
+
+def make_v7_features(X_base, b, r):
+
+    b = np.asarray(b, dtype=np.float64)
+    r = np.asarray(r, dtype=np.float64)
+
+    assert b.shape == r.shape
+    assert b.shape[1] == 100
+
+    n, k = b.shape
+
+    assert X_base.shape == (n*k, 171)
+
+    bz = v7_zscore(b)
+    rz = v7_zscore(r)
+
+    bm = v7_minmax(b)
+    rm = v7_minmax(r)
+
+    br = v7_ranks(b)
+    rr = v7_ranks(r)
+
+    bs = np.sort(b, axis=1)[:, ::-1]
+    rs = np.sort(r, axis=1)[:, ::-1]
+
+    def broadcast(x):
+        return np.broadcast_to(
+            x.reshape(n, 1),
+            (n, k)
+        )
+
+    cols = []
+    names = []
+
+    def add(name, value):
+
+        value = np.asarray(value)
+
+        assert value.shape == (n, k)
+
+        cols.append(value.reshape(-1))
+        names.append(name)
+
+    # --------------------------------------
+    # A. RoBERTa features: 12
+    # --------------------------------------
+
+    add("rob_logit", r)
+    add("rob_zscore", rz)
+    add("rob_minmax", rm)
+    add("rob_rank", rr)
+    add("rob_reciprocal_rank", 1/rr)
+    add("rob_rank_percentile", 1-(rr-1)/(k-1))
+
+    add("rob_distance_top1", rs[:, :1]-r)
+    add("rob_distance_top10", rs[:, 9:10]-r)
+
+    add("rob_gap_1_2", broadcast(rs[:, 0]-rs[:, 1]))
+    add("rob_gap_1_10", broadcast(rs[:, 0]-rs[:, 9]))
+
+    add("rob_mean", broadcast(r.mean(axis=1)))
+    add("rob_std", broadcast(r.std(axis=1)))
+
+    # --------------------------------------
+    # B. Cross-encoder agreement: 12
+    # --------------------------------------
+
+    add("ce_z_mean", (bz+rz)/2)
+    add("ce_z_max", np.maximum(bz, rz))
+    add("ce_z_min", np.minimum(bz, rz))
+
+    add("ce_z_difference", bz-rz)
+    add("ce_z_abs_difference", np.abs(bz-rz))
+
+    add("ce_minmax_mean", (bm+rm)/2)
+
+    add("ce_rank_mean", (br+rr)/2)
+    add("ce_rank_best", np.minimum(br, rr))
+    add("ce_rank_worst", np.maximum(br, rr))
+    add("ce_rank_difference", np.abs(br-rr))
+
+    add("ce_top10_agreement", (br<=10)&(rr<=10))
+    add("ce_rrf", 1/(30+br)+1/(30+rr))
+
+    # --------------------------------------
+    # C. Query confidence: 8
+    # --------------------------------------
+
+    corr = (bz*rz).mean(axis=1)
+
+    overlap10 = (
+        (br<=10)&(rr<=10)
+    ).sum(axis=1)/10
+
+    overlap20 = (
+        (br<=20)&(rr<=20)
+    ).sum(axis=1)/20
+
+    add("ce_score_correlation", broadcast(corr))
+    add("ce_top10_overlap", broadcast(overlap10))
+    add("ce_top20_overlap", broadcast(overlap20))
+
+    add(
+        "ce_top1_agreement",
+        broadcast(
+            b.argmax(axis=1)==r.argmax(axis=1)
+        )
+    )
+
+    add(
+        "ce_gap12_difference",
+        broadcast(
+            (bs[:,0]-bs[:,1]) -
+            (rs[:,0]-rs[:,1])
+        )
+    )
+
+    add(
+        "ce_gap1_10_difference",
+        broadcast(
+            (bs[:,0]-bs[:,9]) -
+            (rs[:,0]-rs[:,9])
+        )
+    )
+
+    add(
+        "ce_std_ratio",
+        broadcast(
+            b.std(axis=1) /
+            (r.std(axis=1)+1e-8)
+        )
+    )
+
+    add(
+        "ce_mean_rank_disagreement",
+        broadcast(
+            np.abs(br-rr).mean(axis=1)
+        )
+    )
+
+    extra = np.column_stack(
+        cols
+    ).astype(np.float32)
+
+    assert extra.shape == (n*k, 32)
+    assert len(names) == 32
+    assert np.isfinite(extra).all()
+
+    X = np.concatenate(
+        [X_base, extra],
+        axis=1
+    ).astype(np.float32)
+
+    assert X.shape == (n*k, 203)
+
+    return X, names
+
+
+X7, extra_names = make_v7_features(
+    X6, bert, rob
+)
+
+assert X7.shape == (400000, 203)
+assert np.isfinite(X7).all()
+
+assert np.array_equal(
+    X7[:, :171], X6
+)
+
+np.save(
+    V7_OUT / "X_v7.npy", X7
+)
+
+np.save(
+    V7_OUT / "extra_feature_names.npy",
+    np.asarray(extra_names)
+)
+
+# Save exact reusable feature source
+
+feature_source = "import numpy as np\n\n"
+
+for fn in [
+    v7_zscore,
+    v7_minmax,
+    v7_ranks,
+    make_v7_features
+]:
+    feature_source += (
+        inspect.getsource(fn) + "\n\n"
+    )
+
+(V7_OUT / "v7_features.py").write_text(
+    feature_source
+)
+
+print("V7 features:", X7.shape)
+print("Feature generation: PASS")
+
+# ==========================================
+# 3. Train/validation split
+# ==========================================
+
+Xtr = X7[:300000]
+Xva = X7[300000:]
+
+Ytr = Y[:300000]
+Yva = Y[300000:]
+
+Gtr = np.full(3000, 100, dtype=np.int32)
+Gva = np.full(1000, 100, dtype=np.int32)
+
+assert len(Xtr) == Gtr.sum()
+assert len(Xva) == Gva.sum()
+
+# ==========================================
+# 4. Evaluation and fusion functions
+# ==========================================
+
+def v7_metrics(ranked):
+
+    return {
+        f"R@{k}": float(
+            np.any(
+                ranked[:, :k] ==
+                val_targets[:, None],
+                axis=1
+            ).mean()
+        )
+        for k in [1, 5, 10, 20, 50, 100, 200]
+        if k <= ranked.shape[1]
+    }
+
+
+def v7_rank_scores(scores):
+
+    return np.take_along_axis(
+        val_ids,
+        np.argsort(
+            -scores,
+            axis=1,
+            kind="stable"
+        ),
+        axis=1
+    )
+
+
+def v7_rrf(base, new, c, w):
+
+    output = []
+
+    for a, b in zip(base, new):
+
+        union = np.union1d(a, b)
+
+        score = np.zeros(
+            len(union), dtype=np.float64
+        )
+
+        score[np.searchsorted(union, a)] += (
+            (1-w) /
+            (c+np.arange(1, len(a)+1))
+        )
+
+        score[np.searchsorted(union, b)] += (
+            w /
+            (c+np.arange(1, len(b)+1))
+        )
+
+        order = np.argsort(
+            -score, kind="stable"
+        )
+
+        output.append(union[order][:200])
+
+    return np.stack(output).astype(np.int32)
+
+
+assert v7_metrics(base_e05)["R@10"] == 0.746
+assert v7_metrics(base_rob)["R@10"] == 0.754
+
+# ==========================================
+# 5. LTR ablation experiments
+# ==========================================
+
+experiments = {
+    "V7_00": (171, 13),
+    "V7_01": (172, 13),
+    "V7_02": (183, 13),
+    "V7_03": (195, 13),
+    "V7_04": (203, 13),
+    "V7_05": (203, 10),
+    "V7_06": (203, 20)
+}
+
+params = {
+    "objective": "lambdarank",
+    "metric": "ndcg",
+    "label_gain": [0, 1],
+    "n_estimators": 300,
+    "learning_rate": 0.05,
+    "num_leaves": 31,
+    "min_child_samples": 40,
+    "random_state": 42,
+    "n_jobs": 4,
+    "deterministic": True,
+    "force_col_wise": True,
+    "verbosity": -1
+}
+
+config = {
+    "params": params,
+    "experiments": experiments,
+    "feature_count": 203,
+    "train_queries": 3000,
+    "validation_queries": 1000
+}
+
+(V7_OUT / "training_config.json").write_text(
+    json.dumps(config, indent=2)
+)
+
+predictions = {}
+rankings = {}
+records = []
+
+for name, (nfeat, trunc) in experiments.items():
+
+    t0 = time.perf_counter()
+
+    model = lgb.LGBMRanker(
+        **params,
+        lambdarank_truncation_level=trunc
+    )
+
+    model.fit(
+        Xtr[:, :nfeat],
+        Ytr,
+        group=Gtr
+    )
+
+    pred = model.predict(
+        Xva[:, :nfeat]
+    ).reshape(1000, 100)
+
+    assert np.isfinite(pred).all()
+
+    ranked = v7_rank_scores(pred)
+
+    predictions[name] = pred
+    rankings[name] = ranked
+
+    model.booster_.save_model(
+        str(MODEL_OUT / f"{name}.txt")
+    )
+
+    np.save(
+        MODEL_OUT / f"{name}_pred.npy",
+        pred
+    )
+
+    np.save(
+        MODEL_OUT / f"{name}_ranked.npy",
+        ranked
+    )
+
+    result = {
+        "model": name,
+        "features": nfeat,
+        "truncation": trunc,
+        **v7_metrics(ranked),
+        "seconds": time.perf_counter()-t0
+    }
+
+    records.append(result)
+
+    print(
+        name,
+        "| Features:", nfeat,
+        "| R@10:", result["R@10"],
+        "| Seconds:", round(result["seconds"], 2)
+    )
+
+    del model
+    gc.collect()
+
+standalone_df = pd.DataFrame(
+    records
+).sort_values("R@10", ascending=False)
+
+standalone_df.to_csv(
+    V7_OUT / "standalone_metrics.csv",
+    index=False
+)
+
+print("\n=== V7 STANDALONE RESULTS ===")
+display(standalone_df)
+
+# Control comparison
+
+v6_reference = np.load(
+    V6_OUT / "models/V6_04_pred.npy"
+).reshape(1000, 100)
+
+control_mae = float(
+    np.abs(
+        predictions["V7_00"]-v6_reference
+    ).mean()
+)
+
+print("Control prediction MAE:", control_mae)
+
+if control_mae > 1e-6:
+    print(
+        "WARNING: V7_00 is not an exact "
+        "V6_04 reproduction."
+    )
+
+# ==========================================
+# 6. Multi-model score ensemble
+# ==========================================
+
+groups = {
+    name: [name]
+    for name in experiments
+}
+
+groups.update({
+    "RoBERTa_features": [
+        "V7_01", "V7_02", "V7_03", "V7_04"
+    ],
+    "Agreement_features": [
+        "V7_03", "V7_04"
+    ],
+    "Boundary_models": [
+        "V7_04", "V7_05", "V7_06"
+    ],
+    "All_new": [
+        "V7_01", "V7_02", "V7_03",
+        "V7_04", "V7_05", "V7_06"
+    ]
+})
+
+ensemble_rankings = {}
+
+for name, members in groups.items():
+
+    for norm in ["zscore", "minmax"]:
+
+        fn = (
+            v7_zscore
+            if norm == "zscore"
+            else v7_minmax
+        )
+
+        score = np.mean(
+            [fn(predictions[m]) for m in members],
+            axis=0
+        )
+
+        ensemble_rankings[(name, norm)] = (
+            v7_rank_scores(score)
+        )
+
+# ==========================================
+# 7. Fusion with existing best models
+# ==========================================
+
+bases = {
+    "E05": base_e05,
+    "E05_RoBERTa": base_rob
+}
+
+fusion_records = []
+
+# Existing model remains a valid choice
+
+best_score = 0.754
+best_ranked = base_rob.copy()
+
+best_config = {
+    "base": "E05_RoBERTa",
+    "group": None,
+    "normalization": None,
+    "members": [],
+    "c": None,
+    "weight": 0.0,
+    **v7_metrics(base_rob)
+}
+
+for base_name, base in bases.items():
+
+    for (group, norm), ranked in tqdm(
+        ensemble_rankings.items(),
+        desc=f"Fusion {base_name}"
+    ):
+
+        for c in [10, 30, 60]:
+
+            for w in [
+                0.05, 0.10, 0.15, 0.20,
+                0.30, 0.40, 0.50, 0.60
+            ]:
+
+                fused = v7_rrf(
+                    base, ranked, c, w
+                )
+
+                metrics = v7_metrics(fused)
+
+                result = {
+                    "base": base_name,
+                    "group": group,
+                    "normalization": norm,
+                    "c": c,
+                    "weight": w,
+                    **metrics
+                }
+
+                fusion_records.append(result)
+
+                if metrics["R@10"] > best_score:
+
+                    best_score = metrics["R@10"]
+                    best_ranked = fused.copy()
+
+                    best_config = {
+                        **result,
+                        "members": groups[group]
+                    }
+
+fusion_df = pd.DataFrame(
+    fusion_records
+).sort_values(
+    ["R@10", "R@5"],
+    ascending=False
+)
+
+fusion_df.to_csv(
+    V7_OUT / "fusion_metrics.csv",
+    index=False
+)
+
+print("\n=== BEST FUSION CONFIGURATIONS ===")
+display(fusion_df.head(15))
+
+# ==========================================
+# 8. Complementarity analysis
+# ==========================================
+
+old_hit = np.any(
+    base_rob[:, :10] ==
+    val_targets[:, None],
+    axis=1
+)
+
+complementarity = []
+
+for name, ranked in rankings.items():
+
+    hit = np.any(
+        ranked[:, :10] ==
+        val_targets[:, None],
+        axis=1
+    )
+
+    complementarity.append({
+        "model": name,
+        "both": int((old_hit & hit).sum()),
+        "baseline_only": int((old_hit & ~hit).sum()),
+        "V7_only": int((~old_hit & hit).sum()),
+        "neither": int((~old_hit & ~hit).sum()),
+        "oracle_R@10": float((old_hit | hit).mean())
+    })
+
+comp_df = pd.DataFrame(complementarity)
+
+comp_df.to_csv(
+    V7_OUT / "complementarity.csv",
+    index=False
+)
+
+print("\n=== COMPLEMENTARITY ===")
+display(comp_df)
+
+# ==========================================
+# 9. Save final results
+# ==========================================
+
+new_hit = np.any(
+    best_ranked[:, :10] ==
+    val_targets[:, None],
+    axis=1
+)
+
+recovered = int(
+    (~old_hit & new_hit).sum()
+)
+
+lost = int(
+    (old_hit & ~new_hit).sum()
+)
+
+assert recovered-lost == round(
+    (best_score-0.754)*1000
+)
+
+np.save(
+    V7_OUT / "best_ranked.npy",
+    best_ranked
+)
+
+(V7_OUT / "best_config.json").write_text(
+    json.dumps(best_config, indent=2)
+)
+
+summary = {
+    "baseline_R@10": 0.754,
+    "best_R@10": float(best_score),
+    "improvement": float(best_score-0.754),
+    "recovered": recovered,
+    "lost": lost,
+    "control_MAE": control_mae,
+    "features": 203,
+    "trained_models": len(experiments),
+    "fusion_experiments": len(fusion_records),
+    "elapsed_minutes": (
+        time.perf_counter()-start
+    )/60
+}
+
+(V7_OUT / "final_summary.json").write_text(
+    json.dumps(summary, indent=2)
+)
+
+# Save fusion source for later reuse
+
+fusion_source = "import numpy as np\n\n"
+
+for fn in [v7_rrf]:
+
+    fusion_source += (
+        inspect.getsource(fn) + "\n\n"
+    )
+
+(V7_OUT / "v7_fusion.py").write_text(
+    fusion_source
+)
+
+print("\n=== V7 FINAL SUMMARY ===")
+
+for key, value in summary.items():
+    print(key, ":", value)
+
+print("Best config:", best_config)
+print("Saved directory:", V7_OUT)
+print("V7 training and evaluation: DONE")
+
+
+
+
+
+# Original Untitled.ipynb cell 245
+import ast
+import json
+import time
+import math
+import re
+import zipfile
+import os
+import numpy as np
+import pandas as pd
+import psutil
+
+from pathlib import Path
+from collections import Counter, defaultdict
+from tqdm.auto import tqdm
+
+start = time.perf_counter()
+
+ROOT = Path("/home/ec2-user/SageMaker")
+V8 = ROOT / "DATA304_LTR_V8_private"
+OUT = ROOT / "DATA304_V8_submission"
+BLOCKS = OUT / "batches"
+
+OUT.mkdir(exist_ok=True)
+BLOCKS.mkdir(exist_ok=True)
+
+N_TEST = 19858
+
+# ==========================================
+# 1. 원본 노트북 및 데이터 복원
+# ==========================================
+
+nb_path = next(
+    x["path"] for x in source_candidates
+    if x["cell"] == 153
+)
+
+nb = json.loads(nb_path.read_text())
+
+def original_source(i):
+    return "".join(nb["cells"][i]["source"])
+
+def load_records(filename):
+
+    with zipfile.ZipFile(
+        ROOT / "project_release.zip"
+    ) as z:
+
+        matches = [
+            x for x in z.namelist()
+            if Path(x).name == filename
+        ]
+
+        assert len(matches) == 1
+
+        with z.open(matches[0]) as f:
+            return json.load(f)
+
+if "cat" not in globals():
+    cat = load_records("catalog.json")
+
+if "test_queries" not in globals():
+    test_queries = load_records(
+        "test_queries.json"
+    )
+
+assert len(cat) == 50000
+assert len(test_queries) == N_TEST
+
+print("Dataset recovery: PASS")
+
+# ==========================================
+# 2. 원본 속성 추출 함수 복원
+# ==========================================
+
+# 학습이나 평가 코드는 실행하지 않고
+# 원본 함수 정의만 복원
+
+for ci in [152, 153, 156, 178]:
+
+    tree = ast.parse(original_source(ci))
+
+    for node in tree.body:
+
+        if isinstance(
+            node,
+            (ast.Import, ast.ImportFrom,
+             ast.FunctionDef)
+        ):
+
+            module = ast.Module(
+                body=[node],
+                type_ignores=[]
+            )
+
+            exec(
+                compile(
+                    module,
+                    f"original_{ci}",
+                    "exec"
+                ),
+                globals()
+            )
+
+# 원본 상품 필드 생성 코드만 복원
+tree = ast.parse(original_source(152))
+
+for node in tree.body:
+
+    if not isinstance(
+        node,
+        (ast.Assign, ast.AnnAssign)
+    ):
+        continue
+
+    names = {
+        n.id for n in ast.walk(node)
+        if isinstance(n, ast.Name)
+        and isinstance(n.ctx, ast.Store)
+    }
+
+    if names & {
+        "V5_FIELDS",
+        "v5_product_fields"
+    }:
+
+        exec(
+            compile(
+                ast.Module(
+                    body=[node],
+                    type_ignores=[]
+                ),
+                "original_product_fields",
+                "exec"
+            ),
+            globals()
+        )
+
+assert "v5_extract" in globals()
+assert "v5_pair_features" in globals()
+assert "make_ce_features_v6" in globals()
+
+# 원본 정규표현식 및 상수 복원
+tree = ast.parse(original_source(153))
+
+for node in tree.body:
+
+    if isinstance(
+        node,
+        (ast.Assign, ast.AnnAssign)
+    ):
+
+        exec(
+            compile(
+                ast.Module(
+                    body=[node],
+                    type_ignores=[]
+                ),
+                "original_constants",
+                "exec"
+            ),
+            globals()
+        )
+
+print("Original feature functions: PASS")
+
+# ==========================================
+# 3. 상품 속성 복원
+# ==========================================
+
+if not all(
+    name in globals()
+    for name in [
+        "v5_product_attrs",
+        "v5_field_attrs",
+        "v5_idf",
+        "v5_default_idf"
+    ]
+):
+
+    # 원본 Cell 154 그대로 재사용
+    exec(
+        compile(
+            original_source(154),
+            "original_product_attributes",
+            "exec"
+        ),
+        globals()
+    )
+
+assert len(v5_product_attrs) == 50000
+
+# ==========================================
+# 4. Test 리뷰 속성 복원
+# ==========================================
+
+v5_query_attrs = []
+v5_individual_attrs = []
+
+for row in tqdm(
+    test_queries,
+    desc="Test review attributes"
+):
+
+    reviews = row["reviews"]
+
+    group = [
+        r["text"] if isinstance(r, dict)
+        else r
+        for r in reviews
+    ]
+
+    assert len(group) == 5
+    assert all(
+        isinstance(t, str) for t in group
+    )
+
+    individual = [
+        v5_extract(t) for t in group
+    ]
+
+    merged = {
+        key: set().union(
+            *(x[key] for x in individual)
+        )
+        for key in individual[0]
+    }
+
+    v5_individual_attrs.append(individual)
+    v5_query_attrs.append(merged)
+
+assert len(v5_query_attrs) == N_TEST
+
+print("Test attributes: PASS")
+
+# ==========================================
+# 5. 모델 및 캐시 검증
+# ==========================================
+
+assert v8_model.num_feature() == 203
+
+assert len(v4_files_v8) == 621
+assert len(v7_files_v8) == 621
+
+assert bert_logits_v8.shape == (N_TEST, 100)
+assert rob_logits_v8.shape == (N_TEST, 100)
+
+v4_paths = sorted(
+    map(Path, v4_files_v8)
+)
+
+v7_paths = sorted(
+    map(Path, v7_files_v8)
+)
+
+# RoBERTa 후보 순서 확인
+rob_ids = np.load(
+    ROOT / "DATA304_RoBERTa_submission"
+    / "roberta_test_candidates.npy",
+    mmap_mode="r"
+)
+
+assert rob_ids.shape == (N_TEST, 100)
+
+# BERT 후보 순서 복원
+ce_paths = sorted(
+    (
+        ROOT / "DATA304_E05_submission"
+        / "ce_batches"
+    ).glob("ce_*.npz")
+)
+
+bert_ids = np.concatenate([
+    np.load(p)["ids"]
+    for p in ce_paths
+], axis=0)
+
+assert bert_ids.shape == (N_TEST, 100)
+
+assert np.array_equal(
+    bert_ids, rob_ids
+), "BERT/RoBERTa candidate mismatch"
+
+print("Candidate alignment: PASS")
+
+# ==========================================
+# 6. 저장된 특징의 원본 재현 검증
+# ==========================================
+
+V7 = ROOT / "DATA304_LTR_V7_private"
+V6 = ROOT / "DATA304_LTR_V6_private"
+
+ref_x = np.load(
+    V7 / "X_v7.npy",
+    mmap_mode="r"
+)
+
+ref_base = np.load(
+    V6 / "features" / "X_v6.npy",
+    mmap_mode="r"
+)
+
+ref_bert = np.load(
+    ROOT / "DATA304_LTR_V6_CE_recovery_private"
+    / "all_ce_logits.npy",
+    mmap_mode="r"
+)
+
+ref_rob = np.load(
+    V7 / "roberta_all_logits.npy",
+    mmap_mode="r"
+)
+
+# BERT 15개 특징 재현
+check_ce = np.concatenate([
+    make_ce_features_v6(x)
+    for x in ref_bert[-32:]
+], axis=0)
+
+np.testing.assert_allclose(
+    check_ce,
+    ref_base[-3200:, 156:171],
+    rtol=1e-5,
+    atol=1e-6
+)
+
+# V7 203개 특징 재현
+check_x, _ = make_v7_features(
+    ref_base[-3200:],
+    ref_bert[-32:],
+    ref_rob[-32:]
+)
+
+np.testing.assert_allclose(
+    check_x,
+    ref_x[-3200:],
+    rtol=1e-5,
+    atol=1e-6
+)
+
+print("Original feature parity: PASS")
+
+# ==========================================
+# 7. V8 추론 및 배치 저장
+# ==========================================
+
+for bi, (p4, p7) in enumerate(
+    tqdm(
+        zip(v4_paths, v7_paths),
+        total=len(v7_paths),
+        desc="V8 final inference"
+    )
+):
+
+    save_path = BLOCKS / f"batch_{bi:05d}.npz"
+
+    with np.load(p7) as d7:
+
+        s = int(d7["start"])
+        ids = d7["candidate_ids"].copy()
+        base_ranked = d7["ranked"].copy()
+
+    n = len(ids)
+    e = s + n
+
+    assert ids.shape == (n, 100)
+
+    assert np.array_equal(
+        ids, bert_ids[s:e]
+    ), f"Candidate mismatch: {bi}"
+
+    # 완료된 배치는 재사용
+    if save_path.exists():
+
+        try:
+
+            with np.load(save_path) as saved:
+
+                valid = (
+                    int(saved["start"]) == s
+                    and np.array_equal(
+                        saved["candidate_ids"], ids
+                    )
+                    and saved["ranked"].shape
+                        == (n, 200)
+                    and saved["scores"].shape
+                        == (n, 100)
+                )
+
+            if valid:
+                continue
+
+        except Exception:
+            pass
+
+    with np.load(p4) as d4:
+
+        candidates = d4["candidates"]
+        offsets = d4["offsets"]
+        features = d4["features"]
+
+        assert features.shape[1] == 106
+        assert len(offsets) == n + 1
+
+        X106 = []
+
+        for j in range(n):
+
+            lo = int(offsets[j])
+            hi = int(offsets[j+1])
+
+            c = candidates[lo:hi]
+
+            # 후보 ID 기준으로 정확하게 정렬
+            order = np.argsort(c)
+            sorted_c = c[order]
+
+            pos = np.searchsorted(
+                sorted_c, ids[j]
+            )
+
+            assert np.all(pos < len(c))
+            assert np.array_equal(
+                sorted_c[pos], ids[j]
+            )
+
+            X106.append(
+                features[lo + order[pos]]
+            )
+
+        X106 = np.concatenate(
+            X106, axis=0
+        ).astype(np.float32)
+
+    # 속성 특징 50개
+    X50 = np.stack([
+        v5_pair_features(s+j, int(pi))
+        for j in range(n)
+        for pi in ids[j]
+    ]).astype(np.float32)
+
+    # 기존 Cross-Encoder logits
+    b = np.asarray(
+        bert_logits_v8[s:e]
+    )
+
+    r = np.asarray(
+        rob_logits_v8[s:e]
+    )
+
+    X15 = np.concatenate([
+        make_ce_features_v6(row)
+        for row in b
+    ], axis=0)
+
+    X171 = np.concatenate(
+        [X106, X50, X15],
+        axis=1
+    ).astype(np.float32)
+
+    assert X171.shape == (n*100, 171)
+
+    X203, _ = make_v7_features(
+        X171, b, r
+    )
+
+    assert X203.shape == (n*100, 203)
+    assert np.isfinite(X203).all()
+
+    # V8_04 예측
+    scores = v8_model.predict(
+        X203,
+        num_threads=4
+    ).reshape(n, 100)
+
+    assert np.isfinite(scores).all()
+
+    order = np.argsort(
+        -scores,
+        axis=1,
+        kind="stable"
+    )
+
+    v8_ranked = np.take_along_axis(
+        ids, order, axis=1
+    )
+
+    # 최종 설정: V7 85%, V8 15%
+    ranked = v7_rrf(
+        base_ranked,
+        v8_ranked,
+        30,
+        0.15
+    )
+
+    assert ranked.shape == (n, 200)
+
+    # 원자적 저장: 중단 시 파일 손상 방지
+    tmp = save_path.with_suffix(".tmp")
+
+    with open(tmp, "wb") as f:
+
+        np.savez(
+            f,
+            start=np.int64(s),
+            candidate_ids=ids,
+            scores=scores,
+            ranked=ranked
+        )
+
+    os.replace(tmp, save_path)
+
+print("V8 inference: DONE")
+
+# ==========================================
+# 8. 전체 결과 결합
+# ==========================================
+
+final_ranked = np.full(
+    (N_TEST, 200),
+    -1,
+    dtype=np.int32
+)
+
+covered = np.zeros(N_TEST, dtype=bool)
+
+for p in sorted(BLOCKS.glob("batch_*.npz")):
+
+    with np.load(p) as d:
+
+        s = int(d["start"])
+        ranked = d["ranked"]
+        e = s + len(ranked)
+
+        assert not covered[s:e].any()
+
+        final_ranked[s:e] = ranked
+        covered[s:e] = True
+
+assert covered.all()
+
+top10 = final_ranked[:, :10].copy()
+
+assert top10.shape == (N_TEST, 10)
+assert top10.min() >= 0
+assert top10.max() < len(cat)
+
+assert all(
+    len(set(row)) == 10
+    for row in top10
+)
+
+np.save(
+    OUT / "final_top200.npy",
+    final_ranked
+)
+
+np.save(
+    OUT / "final_top10.npy",
+    top10
+)
+
+# ==========================================
+# 9. Kaggle 제출 CSV 생성
+# ==========================================
+
+product_ids = np.asarray([
+    row["item_id"] for row in cat
+])
+
+query_ids = [
+    row["query_id"]
+    for row in test_queries
+]
+
+assert len(set(query_ids)) == N_TEST
+
+df = pd.DataFrame({
+    "query_id": query_ids
+})
+
+for j in range(10):
+
+    df[f"item_id_{j+1}"] = (
+        product_ids[top10[:, j]]
+    )
+
+assert df.shape == (N_TEST, 11)
+assert not df.isna().any().any()
+
+csv_path = OUT / "2024320318_final.csv"
+
+df.to_csv(csv_path, index=False)
+
+# 기존 제출 파일과 형식 비교
+previous = pd.read_csv(
+    ROOT / "DATA304_E05_submission"
+    / "2024320318_final.csv",
+    dtype=str
+)
+
+current = pd.read_csv(
+    csv_path,
+    dtype=str
+)
+
+assert previous.columns.tolist() == (
+    current.columns.tolist()
+)
+
+assert previous["query_id"].equals(
+    current["query_id"]
+)
+
+# ==========================================
+# 10. 최종 기록
+# ==========================================
+
+summary = {
+    "model": "V8_04",
+    "validation_R10": 0.760,
+    "base": "V7",
+    "rrf_c": 30,
+    "v8_weight": 0.15,
+    "test_queries": N_TEST,
+    "new_training": 0,
+    "new_ce_inference": 0,
+    "elapsed_minutes": (
+        time.perf_counter()-start
+    ) / 60,
+    "csv_path": str(csv_path)
+}
+
+(OUT / "submission_summary.json").write_text(
+    json.dumps(summary, indent=2)
+)
+
+print("\n=== V8 SUBMISSION SUMMARY ===")
+
+for k, v in summary.items():
+    print(k, ":", v)
+
+print("CSV shape:", df.shape)
+print("CSV verification: PASS")
+print("V8 submission: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 246
+import json
+import time
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+
+from pathlib import Path
+from sklearn.model_selection import GroupKFold
+from tqdm.auto import tqdm
+
+start = time.perf_counter()
+
+ROOT = Path("/home/ec2-user/SageMaker")
+V6 = ROOT / "DATA304_LTR_V6_private"
+V7 = ROOT / "DATA304_LTR_V7_private"
+OUT = ROOT / "DATA304_LTR_V9_private"
+MODELS = OUT / "models"
+
+OUT.mkdir(exist_ok=True)
+MODELS.mkdir(exist_ok=True)
+
+SEED = 42
+N_TRAIN = 3000
+N_VAL = 1000
+K = 100
+
+# ==========================================
+# 1. 기존 특징 및 정답 복원
+# ==========================================
+
+X = np.load(
+    V7 / "X_v7.npy",
+    mmap_mode="r"
+)
+
+Y = np.load(
+    V6 / "features" / "Y_v6.npy"
+).reshape(4000, K)
+
+candidate_ids = np.load(
+    V7 / "candidate_ids.npy"
+)
+
+targets = np.load(
+    V7 / "targets.npy"
+).reshape(-1)
+
+assert X.shape == (400000, 203)
+assert Y.shape == (4000, 100)
+assert candidate_ids.shape == (4000, 100)
+assert targets.shape == (4000,)
+
+assert np.array_equal(
+    Y.astype(bool),
+    candidate_ids == targets[:, None]
+)
+
+assert np.all(Y.sum(axis=1) <= 1)
+
+assert not np.intersect1d(
+    targets[:N_TRAIN],
+    targets[N_TRAIN:]
+).size
+
+print("Data integrity: PASS")
+print("Features:", X.shape)
+print("Training queries:", N_TRAIN)
+print("Validation queries:", N_VAL)
+
+# ==========================================
+# 2. 평가 함수
+# ==========================================
+
+def v9_zscore(a):
+
+    a = np.asarray(a, dtype=np.float64)
+
+    return (
+        (a - a.mean(axis=1, keepdims=True))
+        / (a.std(axis=1, keepdims=True) + 1e-8)
+    )
+
+
+def v9_metrics(scores, labels):
+
+    order = np.argsort(
+        -scores,
+        axis=1,
+        kind="stable"
+    )
+
+    ranked_labels = np.take_along_axis(
+        labels,
+        order,
+        axis=1
+    )
+
+    return {
+        f"R@{k}": float(
+            (ranked_labels[:, :k].sum(axis=1) > 0).mean()
+        )
+        for k in [1, 5, 10, 15, 20, 50, 100]
+    }
+
+
+def row_indices(query_indices):
+
+    return (
+        query_indices[:, None] * K
+        + np.arange(K)[None, :]
+    ).reshape(-1)
+
+
+# ==========================================
+# 3. 사전 정의된 모델 설정
+# ==========================================
+
+COMMON = {
+    "objective": "lambdarank",
+    "metric": "ndcg",
+    "label_gain": [0, 1],
+    "n_estimators": 300,
+    "learning_rate": 0.05,
+    "lambdarank_truncation_level": 13,
+    "random_state": SEED,
+    "n_jobs": 4,
+    "deterministic": True,
+    "force_col_wise": True,
+    "verbosity": -1
+}
+
+CONFIGS = {
+
+    "V9_00": {
+        "num_leaves": 31,
+        "max_depth": -1,
+        "min_child_samples": 40,
+        "reg_alpha": 0.0,
+        "reg_lambda": 0.0,
+        "feature_fraction": 1.0,
+        "bagging_fraction": 1.0,
+        "bagging_freq": 0
+    },
+
+    "V9_01": {
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_child_samples": 80,
+        "reg_alpha": 0.1,
+        "reg_lambda": 1.0,
+        "feature_fraction": 0.9,
+        "bagging_fraction": 0.9,
+        "bagging_freq": 1
+    },
+
+    "V9_02": {
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_child_samples": 120,
+        "reg_alpha": 0.5,
+        "reg_lambda": 3.0,
+        "feature_fraction": 0.8,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1
+    },
+
+    "V9_03": {
+        "num_leaves": 7,
+        "max_depth": 3,
+        "min_child_samples": 200,
+        "reg_alpha": 1.0,
+        "reg_lambda": 5.0,
+        "feature_fraction": 0.7,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1
+    }
+}
+
+# 재현성을 위한 설정 저장
+(OUT / "training_config.json").write_text(
+    json.dumps({
+        "common": COMMON,
+        "configs": CONFIGS,
+        "folds": 3,
+        "seed": SEED,
+        "selection_metric": "OOF_R@10"
+    }, indent=2)
+)
+
+# ==========================================
+# 4. 상품 단위 3-Fold 분할
+# ==========================================
+
+splitter = GroupKFold(n_splits=3)
+
+splits = list(
+    splitter.split(
+        np.arange(N_TRAIN),
+        groups=targets[:N_TRAIN]
+    )
+)
+
+fold_assignment = np.full(
+    N_TRAIN, -1, dtype=np.int32
+)
+
+for fold, (tr, va) in enumerate(splits):
+
+    assert not np.intersect1d(
+        targets[tr],
+        targets[va]
+    ).size
+
+    fold_assignment[va] = fold
+
+    print(
+        f"Fold {fold}:",
+        "Train =", len(tr),
+        "Validation =", len(va)
+    )
+
+assert (fold_assignment >= 0).all()
+
+np.save(
+    OUT / "fold_assignment.npy",
+    fold_assignment
+)
+
+print("Group split: PASS")
+
+# ==========================================
+# 5. OOF 학습
+# ==========================================
+
+results = []
+fold_results = []
+
+all_oof_scores = {}
+all_val_scores = {}
+
+X_val = X[N_TRAIN*K:]
+Y_val = Y[N_TRAIN:]
+
+for name, config in CONFIGS.items():
+
+    model_start = time.perf_counter()
+
+    oof = np.full(
+        (N_TRAIN, K),
+        np.nan,
+        dtype=np.float64
+    )
+
+    val_predictions = []
+    fold_r10 = []
+    fold_train_r10 = []
+
+    for fold, (tr, va) in enumerate(splits):
+
+        tr_rows = row_indices(tr)
+        va_rows = row_indices(va)
+
+        X_tr = X[tr_rows]
+        X_va = X[va_rows]
+
+        y_tr = Y[tr].reshape(-1)
+
+        params = {
+            **COMMON,
+            **config
+        }
+
+        model = lgb.LGBMRanker(**params)
+
+        model.fit(
+            X_tr,
+            y_tr,
+            group=np.full(
+                len(tr), K, dtype=np.int32
+            )
+        )
+
+        train_pred = model.predict(
+            X_tr
+        ).reshape(len(tr), K)
+
+        oof_pred = model.predict(
+            X_va
+        ).reshape(len(va), K)
+
+        val_pred = model.predict(
+            X_val
+        ).reshape(N_VAL, K)
+
+        assert np.isfinite(oof_pred).all()
+        assert np.isfinite(val_pred).all()
+
+        oof[va] = oof_pred
+
+        # Fold별 점수 스케일 차이 보정
+        val_predictions.append(
+            v9_zscore(val_pred)
+        )
+
+        train_metrics = v9_metrics(
+            train_pred, Y[tr]
+        )
+
+        oof_metrics = v9_metrics(
+            oof_pred, Y[va]
+        )
+
+        fold_r10.append(
+            oof_metrics["R@10"]
+        )
+
+        fold_train_r10.append(
+            train_metrics["R@10"]
+        )
+
+        fold_results.append({
+            "model": name,
+            "fold": fold,
+            "train_R10": train_metrics["R@10"],
+            "oof_R10": oof_metrics["R@10"],
+            "gap": (
+                train_metrics["R@10"]
+                - oof_metrics["R@10"]
+            )
+        })
+
+        model.booster_.save_model(
+            str(
+                MODELS / f"{name}_fold{fold}.txt"
+            )
+        )
+
+        print(
+            name,
+            f"Fold {fold}",
+            "Train R10:",
+            round(train_metrics["R@10"], 4),
+            "OOF R10:",
+            round(oof_metrics["R@10"], 4)
+        )
+
+        del X_tr, X_va, model
+
+    assert np.isfinite(oof).all()
+
+    # 3개 Fold 모델 평균
+    val_scores = np.mean(
+        val_predictions,
+        axis=0
+    )
+
+    oof_metrics = v9_metrics(
+        oof,
+        Y[:N_TRAIN]
+    )
+
+    val_metrics = v9_metrics(
+        val_scores,
+        Y_val
+    )
+
+    all_oof_scores[name] = oof
+    all_val_scores[name] = val_scores
+
+    np.save(
+        OUT / f"{name}_oof_scores.npy",
+        oof
+    )
+
+    np.save(
+        OUT / f"{name}_val_scores.npy",
+        val_scores
+    )
+
+    results.append({
+        "model": name,
+        "train_R10": np.mean(fold_train_r10),
+        "OOF_R10": oof_metrics["R@10"],
+        "OOF_R5": oof_metrics["R@5"],
+        "OOF_R20": oof_metrics["R@20"],
+        "fold_std": np.std(fold_r10),
+        "train_oof_gap": (
+            np.mean(fold_train_r10)
+            - oof_metrics["R@10"]
+        ),
+        "old_val_R10": val_metrics["R@10"],
+        "old_val_R5": val_metrics["R@5"],
+        "seconds": (
+            time.perf_counter()-model_start
+        )
+    })
+
+    pd.DataFrame(results).to_csv(
+        OUT / "model_metrics.csv",
+        index=False
+    )
+
+    pd.DataFrame(fold_results).to_csv(
+        OUT / "fold_metrics.csv",
+        index=False
+    )
+
+# ==========================================
+# 6. OOF 기준 모델 선택
+# ==========================================
+
+result_df = pd.DataFrame(results)
+
+result_df = result_df.sort_values(
+    ["OOF_R10", "fold_std"],
+    ascending=[False, True]
+).reset_index(drop=True)
+
+best_name = str(
+    result_df.iloc[0]["model"]
+)
+
+print("\n=== V9 MODEL COMPARISON ===")
+display(result_df)
+
+print("\n=== FOLD DETAILS ===")
+display(pd.DataFrame(fold_results))
+
+# ==========================================
+# 7. 정규화 효과 비교
+# ==========================================
+
+control = result_df[
+    result_df["model"] == "V9_00"
+].iloc[0]
+
+best = result_df.iloc[0]
+
+summary = {
+    "best_model": best_name,
+    "control_OOF_R10": float(control["OOF_R10"]),
+    "best_OOF_R10": float(best["OOF_R10"]),
+    "OOF_improvement": float(
+        best["OOF_R10"] - control["OOF_R10"]
+    ),
+    "control_train_oof_gap": float(
+        control["train_oof_gap"]
+    ),
+    "best_train_oof_gap": float(
+        best["train_oof_gap"]
+    ),
+    "control_fold_std": float(
+        control["fold_std"]
+    ),
+    "best_fold_std": float(
+        best["fold_std"]
+    ),
+    "old_validation_R10": float(
+        best["old_val_R10"]
+    ),
+    "selection": "OOF only",
+    "elapsed_minutes": (
+        time.perf_counter()-start
+    ) / 60
+}
+
+(OUT / "best_config.json").write_text(
+    json.dumps({
+        **summary,
+        "params": CONFIGS[best_name],
+        "members": [
+            f"{best_name}_fold{i}.txt"
+            for i in range(3)
+        ],
+        "normalization": "zscore",
+        "aggregation": "mean"
+    }, indent=2)
+)
+
+# ==========================================
+# 8. 선택된 모델 순위 저장
+# ==========================================
+
+best_scores = all_val_scores[best_name]
+
+order = np.argsort(
+    -best_scores,
+    axis=1,
+    kind="stable"
+)
+
+best_ranked = np.take_along_axis(
+    candidate_ids[N_TRAIN:],
+    order,
+    axis=1
+).astype(np.int32)
+
+np.save(
+    OUT / "best_ranked.npy",
+    best_ranked
+)
+
+np.save(
+    OUT / "best_scores.npy",
+    best_scores
+)
+
+result_df.to_csv(
+    OUT / "model_metrics.csv",
+    index=False
+)
+
+(OUT / "summary.json").write_text(
+    json.dumps(summary, indent=2)
+)
+
+print("\n=== V9 FINAL SUMMARY ===")
+
+for k, v in summary.items():
+    print(k, ":", v)
+
+print("Saved directory:", OUT)
+print("V9 training: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 248
+import os
+import json
+import time
+import shutil
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+
+from pathlib import Path
+from tqdm.auto import tqdm
+
+start = time.perf_counter()
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+V9 = ROOT / "DATA304_LTR_V9_private"
+OUT = ROOT / "DATA304_V9_submission"
+ROB = ROOT / "DATA304_RoBERTa_submission"
+E05 = ROOT / "DATA304_E05_submission"
+
+BLOCKS = OUT / "batches"
+FEATURES = OUT / "feature_batches"
+
+for p in [OUT, BLOCKS, FEATURES]:
+    p.mkdir(exist_ok=True)
+
+N_TEST = 19858
+K = 100
+
+RRF_C = 30
+V9_WEIGHT = 0.30
+
+# ==========================================
+# 1. V9 Fold 모델 복원
+# ==========================================
+
+config = json.loads(
+    (V9 / "best_config.json").read_text()
+)
+
+assert config["best_model"] == "V9_02"
+
+models_v9 = [
+    lgb.Booster(
+        model_file=str(
+            V9 / "models" / f"V9_02_fold{i}.txt"
+        )
+    )
+    for i in range(3)
+]
+
+assert all(
+    m.num_feature() == 203
+    for m in models_v9
+)
+
+assert all(
+    m.num_trees() == 300
+    for m in models_v9
+)
+
+print("V9 fold models: PASS")
+
+# ==========================================
+# 2. 기존 테스트 캐시 복원
+# ==========================================
+
+base_v9 = np.load(
+    ROB / "final_top200.npy",
+    mmap_mode="r"
+)
+
+rob_ids = np.load(
+    ROB / "roberta_test_candidates.npy",
+    mmap_mode="r"
+)
+
+b_logits = np.load(
+    E05 / "test_ce_logits.npy",
+    mmap_mode="r"
+)
+
+r_logits = np.load(
+    ROB / "roberta_test_logits.npy",
+    mmap_mode="r"
+)
+
+ce_paths = sorted(
+    (E05 / "ce_batches").glob("ce_*.npz")
+)
+
+bert_ids = []
+
+for p in ce_paths:
+    with np.load(p, allow_pickle=False) as d:
+        bert_ids.append(d["ids"])
+
+bert_ids = np.concatenate(
+    bert_ids, axis=0
+)
+
+assert base_v9.shape == (N_TEST, 200)
+assert rob_ids.shape == (N_TEST, K)
+assert b_logits.shape == (N_TEST, K)
+assert r_logits.shape == (N_TEST, K)
+
+assert np.array_equal(
+    bert_ids, rob_ids
+)
+
+assert len(cat) == 50000
+assert len(test_queries) == N_TEST
+assert len(v5_query_attrs) == N_TEST
+assert len(v5_individual_attrs) == N_TEST
+assert len(v5_product_attrs) == 50000
+
+v4_paths = sorted(map(Path, v4_files_v8))
+v7_paths = sorted(map(Path, v7_files_v8))
+
+assert len(v4_paths) == len(v7_paths) == 621
+
+print("Test cache alignment: PASS")
+
+# ==========================================
+# 3. 디스크 공간 확인
+# ==========================================
+
+free_gib = shutil.disk_usage(OUT).free / 2**30
+
+feature_gib = (
+    N_TEST * K * 203 * 4
+) / 2**30
+
+SAVE_FEATURES = free_gib > feature_gib + 2
+
+print("Available disk GiB:", round(free_gib, 2))
+print("Feature cache GiB:", round(feature_gib, 2))
+print("Save reusable features:", SAVE_FEATURES)
+
+# ==========================================
+# 4. Fold 점수 정규화
+# ==========================================
+
+def v9_normalize(scores):
+
+    scores = np.asarray(
+        scores, dtype=np.float64
+    )
+
+    return (
+        scores - scores.mean(
+            axis=1, keepdims=True
+        )
+    ) / (
+        scores.std(
+            axis=1, keepdims=True
+        ) + 1e-8
+    )
+
+
+def v9_predict(X, n):
+
+    predictions = []
+
+    for model in models_v9:
+
+        score = model.predict(
+            X, num_threads=4
+        ).reshape(n, K)
+
+        predictions.append(
+            v9_normalize(score)
+        )
+
+    return np.mean(
+        predictions, axis=0
+    )
+
+# ==========================================
+# 5. Validation 예측 재현 확인
+# ==========================================
+
+X_ref = np.load(
+    ROOT / "DATA304_LTR_V7_private"
+    / "X_v7.npy",
+    mmap_mode="r"
+)
+
+saved_val = np.load(
+    V9 / "V9_02_val_scores.npy"
+)
+
+reproduced_val = v9_predict(
+    X_ref[-100000:],
+    1000
+)
+
+np.testing.assert_allclose(
+    reproduced_val,
+    saved_val,
+    rtol=1e-6,
+    atol=1e-7
+)
+
+print("V9 validation prediction parity: PASS")
+
+# ==========================================
+# 6. 특징 복원 및 최종 추론
+# ==========================================
+
+for bi, (p4, p7) in enumerate(
+    tqdm(
+        zip(v4_paths, v7_paths),
+        total=len(v7_paths),
+        desc="V9 test inference"
+    )
+):
+
+    result_path = BLOCKS / f"batch_{bi:05d}.npz"
+    feature_path = FEATURES / f"features_{bi:05d}.npz"
+
+    with np.load(p7, allow_pickle=False) as d7:
+
+        s = int(d7["start"])
+        ids = d7["candidate_ids"].copy()
+
+    n = len(ids)
+    e = s + n
+
+    assert ids.shape == (n, K)
+    assert np.array_equal(ids, rob_ids[s:e])
+    assert np.array_equal(ids, bert_ids[s:e])
+
+    # 이미 완료된 배치 재사용
+    if result_path.exists():
+
+        try:
+            with np.load(result_path) as saved:
+
+                valid = (
+                    int(saved["start"]) == s
+                    and np.array_equal(
+                        saved["candidate_ids"], ids
+                    )
+                    and saved["ranked"].shape == (n, 200)
+                    and saved["scores"].shape == (n, K)
+                    and np.isfinite(saved["scores"]).all()
+                )
+
+            if valid:
+                continue
+
+        except Exception:
+            pass
+
+    X203 = None
+
+    # 저장된 203개 특징 재사용
+    if feature_path.exists():
+
+        try:
+            with np.load(feature_path) as d:
+
+                if (
+                    int(d["start"]) == s
+                    and np.array_equal(
+                        d["candidate_ids"], ids
+                    )
+                    and d["X"].shape == (n*K, 203)
+                ):
+
+                    X203 = d["X"].copy()
+
+        except Exception:
+            X203 = None
+
+    # 특징 캐시가 없을 때만 계산
+    if X203 is None:
+
+        # ----------------------------------
+        # A. 기존 검색 특징 106개
+        # ----------------------------------
+
+        with np.load(p4, allow_pickle=False) as d4:
+
+            candidates = d4["candidates"]
+            offsets = d4["offsets"]
+            features = d4["features"]
+
+            assert features.shape[1] == 106
+            assert len(offsets) == n + 1
+
+            X106 = []
+
+            for j in range(n):
+
+                lo = int(offsets[j])
+                hi = int(offsets[j+1])
+
+                c = candidates[lo:hi]
+
+                order = np.argsort(c)
+                sorted_c = c[order]
+
+                pos = np.searchsorted(
+                    sorted_c, ids[j]
+                )
+
+                assert np.all(pos < len(c))
+
+                assert np.array_equal(
+                    sorted_c[pos], ids[j]
+                )
+
+                X106.append(
+                    features[lo + order[pos]]
+                )
+
+            X106 = np.concatenate(
+                X106, axis=0
+            ).astype(np.float32)
+
+        # ----------------------------------
+        # B. 상품·리뷰 속성 특징 50개
+        # ----------------------------------
+
+        X50 = np.stack([
+            v5_pair_features(s+j, int(pi))
+            for j in range(n)
+            for pi in ids[j]
+        ]).astype(np.float32)
+
+        # ----------------------------------
+        # C. BERT 특징 15개
+        # ----------------------------------
+
+        b = np.asarray(b_logits[s:e])
+        r = np.asarray(r_logits[s:e])
+
+        X15 = np.concatenate([
+            make_ce_features_v6(row)
+            for row in b
+        ], axis=0)
+
+        X171 = np.concatenate(
+            [X106, X50, X15],
+            axis=1
+        ).astype(np.float32)
+
+        assert X171.shape == (n*K, 171)
+
+        # ----------------------------------
+        # D. RoBERTa 및 일치도 특징 32개
+        # ----------------------------------
+
+        X203, _ = make_v7_features(
+            X171, b, r
+        )
+
+        assert X203.shape == (n*K, 203)
+        assert np.isfinite(X203).all()
+
+        # 다음 실험에서 재사용할 특징 저장
+        if SAVE_FEATURES:
+
+            tmp = feature_path.with_suffix(".tmp")
+
+            with open(tmp, "wb") as f:
+
+                np.savez(
+                    f,
+                    start=np.int64(s),
+                    candidate_ids=ids,
+                    X=X203
+                )
+
+            os.replace(tmp, feature_path)
+
+    assert X203.shape == (n*K, 203)
+    assert np.isfinite(X203).all()
+
+    # --------------------------------------
+    # E. Fold 모델 3개 예측 및 평균
+    # --------------------------------------
+
+    scores = v9_predict(X203, n)
+
+    assert np.isfinite(scores).all()
+
+    order = np.argsort(
+        -scores,
+        axis=1,
+        kind="stable"
+    )
+
+    v9_ranked = np.take_along_axis(
+        ids, order, axis=1
+    )
+
+    # --------------------------------------
+    # F. RoBERTa 70% + V9 30%
+    # --------------------------------------
+
+    ranked = v7_rrf(
+        base_v9[s:e],
+        v9_ranked,
+        RRF_C,
+        V9_WEIGHT
+    )
+
+    assert ranked.shape == (n, 200)
+
+    # 중단 후 재개 가능한 배치 저장
+    tmp = result_path.with_suffix(".tmp")
+
+    with open(tmp, "wb") as f:
+
+        np.savez(
+            f,
+            start=np.int64(s),
+            candidate_ids=ids,
+            scores=scores,
+            standalone_ranked=v9_ranked,
+            ranked=ranked
+        )
+
+    os.replace(tmp, result_path)
+
+print("V9 test inference: DONE")
+
+# ==========================================
+# 7. 전체 배치 결합
+# ==========================================
+
+final_ranked_v9 = np.full(
+    (N_TEST, 200),
+    -1,
+    dtype=np.int32
+)
+
+standalone_v9 = np.full(
+    (N_TEST, K),
+    -1,
+    dtype=np.int32
+)
+
+covered = np.zeros(
+    N_TEST, dtype=bool
+)
+
+result_paths = sorted(
+    BLOCKS.glob("batch_*.npz")
+)
+
+assert len(result_paths) == 621
+
+for p in result_paths:
+
+    with np.load(p) as d:
+
+        s = int(d["start"])
+        ranked = d["ranked"]
+        e = s + len(ranked)
+
+        assert 0 <= s < e <= N_TEST
+        assert not covered[s:e].any()
+
+        final_ranked_v9[s:e] = ranked
+        standalone_v9[s:e] = d["standalone_ranked"]
+
+        covered[s:e] = True
+
+assert covered.all()
+
+top10_v9 = final_ranked_v9[:, :10].copy()
+
+assert top10_v9.shape == (N_TEST, 10)
+assert top10_v9.min() >= 0
+assert top10_v9.max() < len(cat)
+
+assert np.all(
+    np.diff(
+        np.sort(top10_v9, axis=1),
+        axis=1
+    ) > 0
+)
+
+np.save(
+    OUT / "final_top200.npy",
+    final_ranked_v9
+)
+
+np.save(
+    OUT / "final_top10.npy",
+    top10_v9
+)
+
+np.save(
+    OUT / "standalone_top100.npy",
+    standalone_v9
+)
+
+print("Final ranking: PASS")
+
+# ==========================================
+# 8. Kaggle CSV 생성
+# ==========================================
+
+product_ids = np.asarray([
+    row["item_id"] for row in cat
+])
+
+query_ids = [
+    row["query_id"] for row in test_queries
+]
+
+assert len(set(query_ids)) == N_TEST
+assert len(set(product_ids)) == len(cat)
+
+df_v9 = pd.DataFrame({
+    "query_id": query_ids
+})
+
+for j in range(10):
+
+    df_v9[f"item_id_{j+1}"] = (
+        product_ids[top10_v9[:, j]]
+    )
+
+assert df_v9.shape == (N_TEST, 11)
+assert not df_v9.isna().any().any()
+
+csv_path = OUT / "2024320318_final.csv"
+
+df_v9.to_csv(
+    csv_path, index=False
+)
+
+# ==========================================
+# 9. CSV 형식 및 무결성 검증
+# ==========================================
+
+previous = pd.read_csv(
+    E05 / "2024320318_final.csv",
+    dtype=str,
+    keep_default_na=False
+)
+
+current = pd.read_csv(
+    csv_path,
+    dtype=str,
+    keep_default_na=False
+)
+
+assert current.shape == (N_TEST, 11)
+
+assert (
+    previous.columns.tolist()
+    == current.columns.tolist()
+)
+
+assert previous["query_id"].equals(
+    current["query_id"]
+)
+
+assert not (current == "").any().any()
+
+valid_ids = set(map(str, product_ids))
+
+assert set(
+    current.iloc[:, 1:].to_numpy().ravel()
+).issubset(valid_ids)
+
+# 기존 RoBERTa와의 결과 변화량
+changed_queries = int(
+    np.any(
+        top10_v9 != base_v9[:, :10],
+        axis=1
+    ).sum()
+)
+
+changed_top10_sets = int(
+    np.any(
+        np.sort(top10_v9, axis=1)
+        != np.sort(base_v9[:, :10], axis=1),
+        axis=1
+    ).sum()
+)
+
+# ==========================================
+# 10. 실험 기록 저장
+# ==========================================
+
+summary = {
+    "model": "V9_02",
+    "fold_models": 3,
+    "selection": "OOF only",
+    "OOF_R10": config["best_OOF_R10"],
+    "old_validation_standalone_R10": (
+        config["old_validation_R10"]
+    ),
+    "base": "E05_RoBERTa",
+    "base_weight": 0.70,
+    "v9_weight": V9_WEIGHT,
+    "rrf_c": RRF_C,
+    "fold_normalization": "zscore",
+    "fold_aggregation": "mean",
+    "test_queries": N_TEST,
+    "changed_queries": changed_queries,
+    "changed_top10_sets": changed_top10_sets,
+    "feature_cache_saved": SAVE_FEATURES,
+    "new_training": 0,
+    "new_ce_inference": 0,
+    "elapsed_minutes": (
+        time.perf_counter() - start
+    ) / 60,
+    "csv_path": str(csv_path)
+}
+
+(OUT / "submission_summary.json").write_text(
+    json.dumps(summary, indent=2)
+)
+
+print("\n=== V9 SUBMISSION SUMMARY ===")
+
+for k, v in summary.items():
+    print(k, ":", v)
+
+print("CSV shape:", current.shape)
+print("CSV verification: PASS")
+print("V9 submission: DONE")
+
+

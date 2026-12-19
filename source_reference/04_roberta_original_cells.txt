@@ -1,0 +1,1843 @@
+# Historical notebook source excerpts (not standalone executable scripts)
+
+
+# Original Untitled.ipynb cell 224
+import json
+import time
+import zipfile
+import numpy as np
+import torch
+import gc
+
+from pathlib import Path
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+ROB_OUT = ROOT / "DATA304_RoBERTa_CE_private"
+ROB_OUT.mkdir(exist_ok=True)
+
+MINING = (
+    ROOT / "DATA304_CE_HN_v3_private"
+    / "mining"
+)
+
+V6_OUT = ROOT / "DATA304_LTR_V6_private"
+
+start = time.time()
+
+# 기존 GPU 모델 해제
+for name in ["li_model", "ce_model"]:
+    if name in globals():
+        globals()[name].cpu()
+
+gc.collect()
+torch.cuda.empty_cache()
+
+# ==========================================
+# 1. 기존 학습 데이터 재사용
+# ==========================================
+
+def rob_load(filename):
+
+    with zipfile.ZipFile(
+        ROOT / "project_release.zip"
+    ) as z:
+
+        paths = [
+            p for p in z.namelist()
+            if Path(p).name == filename
+        ]
+
+        assert len(paths) == 1
+
+        return json.loads(z.read(paths[0]))
+
+
+if "cat" not in globals():
+    cat = rob_load("catalog.json")
+
+if "train" not in globals():
+    train = rob_load("train_gold.json")
+
+rob_train_ix = np.load(
+    MINING / "train_indices.npy"
+)
+
+rob_targets = np.load(
+    MINING / "train_targets.npy"
+)
+
+rob_negatives = np.load(
+    MINING / "negative_ids.npy"
+)
+
+rob_val_ix = np.load(
+    V6_OUT / "features/query_indices.npy"
+)[-1000:]
+
+rob_val_candidates = np.load(
+    V6_OUT / "features/candidate_ids.npy"
+)[-1000:]
+
+rob_val_targets = np.load(
+    V6_OUT / "targets.npy"
+)[-1000:]
+
+rob_base_ranked = np.load(
+    V6_OUT / "ensemble/best_ranked.npy"
+)
+
+# ==========================================
+# 2. 학습 데이터 무결성 검증
+# ==========================================
+
+assert rob_train_ix.shape == (16000,)
+assert rob_targets.shape == (16000,)
+assert rob_negatives.shape == (16000, 10)
+
+assert rob_val_candidates.shape == (1000, 100)
+assert rob_base_ranked.shape == (1000, 200)
+
+assert len(np.unique(rob_train_ix)) == 16000
+
+assert len(np.intersect1d(
+    rob_train_ix, rob_val_ix
+)) == 0
+
+assert rob_negatives.min() >= 0
+assert rob_negatives.max() < len(cat)
+
+assert not np.any(
+    rob_negatives == rob_targets[:, None]
+)
+
+assert all(
+    len(np.unique(row)) == 10
+    for row in rob_negatives
+)
+
+baseline = np.any(
+    rob_base_ranked[:, :10]
+    == rob_val_targets[:, None],
+    axis=1
+).mean()
+
+assert abs(baseline - 0.746) < 1e-6
+
+# ==========================================
+# 3. 학습용 텍스트 준비
+# ==========================================
+
+def rob_flatten(x):
+
+    if x is None:
+        return ""
+
+    if isinstance(x, str):
+        return x
+
+    if isinstance(x, dict):
+        return " ".join(
+            rob_flatten(v) for v in x.values()
+        )
+
+    if isinstance(x, (list, tuple)):
+        return " ".join(
+            rob_flatten(v) for v in x
+        )
+
+    return str(x)
+
+
+def rob_query(row):
+
+    return " ".join([
+        rob_flatten(
+            r.get("text", "")
+            if isinstance(r, dict)
+            else r
+        )
+        for r in row["reviews"]
+    ])
+
+
+rob_products = [
+    " ".join(
+        rob_flatten(row.get(key))
+        for key in [
+            "title",
+            "store",
+            "features",
+            "description"
+        ]
+    )
+    for row in cat
+]
+
+rob_train_texts = [
+    rob_query(train[int(i)])
+    for i in rob_train_ix
+]
+
+rob_val_texts = [
+    rob_query(train[int(i)])
+    for i in rob_val_ix
+]
+
+# ==========================================
+# 4. 기존 Negative 정보 확인
+# ==========================================
+
+config_path = MINING / "mining_config.json"
+
+if config_path.exists():
+
+    config = json.loads(
+        config_path.read_text()
+    )
+
+    # 원문 데이터 없이 설정 정보만 출력
+    for key, value in config.items():
+
+        if isinstance(value, (int, float, bool)):
+            print(key, ":", value)
+
+source_path = MINING / "negative_sources.npy"
+
+if source_path.exists():
+
+    sources = np.load(
+        source_path,
+        allow_pickle=False
+    )
+
+    print("Negative source shape:", sources.shape)
+
+    if np.issubdtype(sources.dtype, np.number):
+
+        values, counts = np.unique(
+            sources,
+            return_counts=True
+        )
+
+        print("Source distribution:")
+
+        for v, c in zip(values, counts):
+            print(int(v), int(c))
+
+# ==========================================
+# 5. 학습 설정
+# ==========================================
+
+ROB_CONFIG = {
+    "checkpoint": "FacebookAI/roberta-base",
+    "seed": 42,
+    "max_length": 384,
+    "train_queries": 16000,
+    "negatives_per_query": 3,
+    "learning_rate": 2e-5,
+    "weight_decay": 0.01,
+    "loss": "listwise",
+    "optimizer_steps": 1000,
+    "gradient_accumulation": 4,
+    "validation_queries": 1000,
+    "validation_candidates": 100
+}
+
+(ROB_OUT / "config.json").write_text(
+    json.dumps(ROB_CONFIG, indent=2)
+)
+
+free, total = torch.cuda.mem_get_info()
+
+print("\n=== RoBERTa preparation ===")
+print("Training queries:", len(rob_train_texts))
+print("Training negatives:", rob_negatives.shape)
+print("Validation queries:", len(rob_val_texts))
+print("Validation candidates:", rob_val_candidates.shape)
+print("Products:", len(rob_products))
+print("Baseline R@10:", baseline)
+print("Data split audit: PASS")
+print("Negative contamination: 0")
+print("Free VRAM GiB:", round(free / 2**30, 2))
+print("Elapsed seconds:", round(time.time()-start, 2))
+print("RoBERTa preparation: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 225
+
+import os
+import gc
+import json
+import time
+import random
+import hashlib
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+
+from pathlib import Path
+from tqdm.auto import tqdm
+from transformers import (
+    AutoTokenizer,
+    AutoModelForSequenceClassification,
+    get_linear_schedule_with_warmup
+)
+
+# ==================================================
+# 0. Configuration
+# ==================================================
+
+SEED = 42
+MAX_LEN = 384
+Q_LEN = 240
+P_LEN = 140
+
+STEPS = 1000
+ACCUM = 4
+QUERY_BATCH = 4
+SAVE_EVERY = 250
+LR = 2e-5
+
+DEVICE = "cuda"
+
+ROB_OUT = Path(ROB_OUT)
+
+MODEL_OUT = ROB_OUT / "model"
+CKPT_OUT = ROB_OUT / "checkpoints"
+VAL_OUT = ROB_OUT / "validation_blocks"
+
+for p in [MODEL_OUT, CKPT_OUT, VAL_OUT]:
+    p.mkdir(parents=True, exist_ok=True)
+
+start = time.perf_counter()
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
+
+assert torch.cuda.is_available()
+
+gc.collect()
+torch.cuda.empty_cache()
+
+# ==================================================
+# 1. Model
+# ==================================================
+
+MODEL_ID = "FacebookAI/roberta-base"
+
+if (MODEL_OUT / "config.json").exists():
+    load_path = str(MODEL_OUT)
+else:
+    load_path = MODEL_ID
+
+rob_tokenizer = AutoTokenizer.from_pretrained(
+    load_path,
+    trust_remote_code=False
+)
+
+rob_model = AutoModelForSequenceClassification.from_pretrained(
+    load_path,
+    num_labels=1,
+    trust_remote_code=False
+).to(DEVICE)
+
+rob_model.gradient_checkpointing_enable()
+
+optimizer = torch.optim.AdamW(
+    rob_model.parameters(),
+    lr=LR,
+    weight_decay=0.01
+)
+
+scheduler = get_linear_schedule_with_warmup(
+    optimizer,
+    num_warmup_steps=100,
+    num_training_steps=STEPS
+)
+
+USE_BF16 = torch.cuda.is_bf16_supported()
+
+AMP_DTYPE = (
+    torch.bfloat16
+    if USE_BF16
+    else torch.float16
+)
+
+scaler = torch.amp.GradScaler(
+    "cuda",
+    enabled=not USE_BF16
+)
+
+print("Precision:", AMP_DTYPE)
+
+# ==================================================
+# 2. Reproducible training identity
+# ==================================================
+
+def rob_hash(a):
+    return hashlib.sha256(
+        np.ascontiguousarray(a).tobytes()
+    ).hexdigest()
+
+identity = {
+    "model": MODEL_ID,
+    "revision": getattr(
+        rob_model.config, "_commit_hash", None
+    ),
+    "seed": SEED,
+    "steps": STEPS,
+    "accumulation": ACCUM,
+    "query_batch": QUERY_BATCH,
+    "max_length": MAX_LEN,
+    "query_length": Q_LEN,
+    "product_length": P_LEN,
+    "learning_rate": LR,
+    "loss": "listwise_plus_hardest",
+    "train_index_hash": rob_hash(rob_train_ix),
+    "negative_hash": rob_hash(rob_negatives),
+    "target_hash": rob_hash(rob_targets),
+    "validation_candidate_hash": rob_hash(
+        rob_val_candidates
+    )
+}
+
+identity_path = ROB_OUT / "training_identity.json"
+
+if identity_path.exists():
+
+    old_identity = json.loads(
+        identity_path.read_text()
+    )
+
+    # 로컬 모델 재로드 시 revision 값은 달라질 수 있음
+    old_identity.pop("revision", None)
+
+    current_identity = identity.copy()
+    current_identity.pop("revision", None)
+
+    assert old_identity == current_identity, (
+        "Training configuration mismatch"
+    )
+
+else:
+
+    identity_path.write_text(
+        json.dumps(identity, indent=2)
+    )
+
+# ==================================================
+# 3. Pair packing
+# ==================================================
+
+assert (
+    Q_LEN + P_LEN
+    + rob_tokenizer.num_special_tokens_to_add(pair=True)
+    <= MAX_LEN
+)
+
+def rob_pack(queries, products):
+
+    q_ids = rob_tokenizer(
+        queries,
+        add_special_tokens=False,
+        truncation=True,
+        max_length=Q_LEN,
+        verbose=False
+    )["input_ids"]
+
+    p_ids = rob_tokenizer(
+        products,
+        add_special_tokens=False,
+        truncation=True,
+        max_length=P_LEN,
+        verbose=False
+    )["input_ids"]
+
+    encoded = []
+
+    for q, p in zip(q_ids, p_ids):
+
+        ids = rob_tokenizer.build_inputs_with_special_tokens(
+            q, p
+        )
+
+        assert len(ids) <= MAX_LEN
+
+        encoded.append({
+            "input_ids": ids,
+            "attention_mask": [1] * len(ids)
+        })
+
+    batch = rob_tokenizer.pad(
+        encoded,
+        padding=True,
+        pad_to_multiple_of=8,
+        return_tensors="pt"
+    )
+
+    return {
+        k: v.to(DEVICE)
+        for k, v in batch.items()
+    }
+
+# ==================================================
+# 4. Negative sampling
+# ==================================================
+
+sources = np.load(
+    MINING / "negative_sources.npy",
+    allow_pickle=False
+)
+
+assert sources.shape == rob_negatives.shape
+
+assert set(np.unique(sources)) == {0, 1, 2, 3}
+
+# 매 쿼리에서 서로 다른 3개 출처 선택
+# 출처 번호 자체를 난이도로 간주하지 않음
+
+def rob_sample_negatives(qi, rng):
+
+    row_sources = sources[qi]
+
+    selected_sources = rng.choice(
+        np.unique(row_sources),
+        size=3,
+        replace=False
+    )
+
+    positions = [
+        rng.choice(
+            np.flatnonzero(row_sources == source)
+        )
+        for source in selected_sources
+    ]
+
+    return rob_negatives[
+        qi, positions
+    ].astype(np.int64)
+
+# ==================================================
+# 5. Ranking loss
+# ==================================================
+
+def rob_loss(logits):
+
+    logits = logits.float()
+
+    # 첫 번째 후보가 positive
+    targets = torch.zeros(
+        logits.shape[0],
+        dtype=torch.long,
+        device=logits.device
+    )
+
+    listwise = F.cross_entropy(
+        logits, targets
+    )
+
+    positive = logits[:, 0]
+
+    hardest_negative = logits[:, 1:].max(
+        dim=1
+    ).values
+
+    hardest_loss = F.softplus(
+        hardest_negative - positive
+    ).mean()
+
+    return (
+        0.8 * listwise
+        + 0.2 * hardest_loss
+    )
+
+# ==================================================
+# 6. Resume training
+# ==================================================
+
+latest_path = CKPT_OUT / "latest.pt"
+
+start_step = 0
+loss_history = []
+
+if latest_path.exists():
+
+    # 본인이 생성한 로컬 체크포인트만 로드
+    state = torch.load(
+        latest_path,
+        map_location="cpu",
+        weights_only=False
+    )
+
+    rob_model.load_state_dict(
+        state["model"]
+    )
+
+    optimizer.load_state_dict(
+        state["optimizer"]
+    )
+
+    scheduler.load_state_dict(
+        state["scheduler"]
+    )
+
+    scaler.load_state_dict(
+        state["scaler"]
+    )
+
+    start_step = int(state["step"])
+
+    loss_history = state["loss_history"]
+
+    if "torch_rng" in state:
+        torch.set_rng_state(state["torch_rng"])
+
+    if "cuda_rng" in state:
+        torch.cuda.set_rng_state_all(
+            state["cuda_rng"]
+        )
+
+    del state
+
+    print("Resuming from step:", start_step)
+
+elif (MODEL_OUT / "config.json").exists():
+
+    raise RuntimeError(
+        "Final model exists without training checkpoint. "
+        "Do not restart training automatically."
+    )
+
+# ==================================================
+# 7. Training order
+# ==================================================
+
+rng_order = np.random.default_rng(SEED)
+
+train_order = rng_order.permutation(
+    len(rob_train_texts)
+)
+
+assert len(train_order) == (
+    STEPS * ACCUM * QUERY_BATCH
+)
+
+# ==================================================
+# 8. Training
+# ==================================================
+
+rob_model.train()
+
+progress = tqdm(
+    range(start_step, STEPS),
+    desc="RoBERTa CE training",
+    initial=start_step,
+    total=STEPS
+)
+
+for step in progress:
+
+    optimizer.zero_grad(set_to_none=True)
+
+    step_loss = 0.0
+
+    for micro in range(ACCUM):
+
+        rng = np.random.default_rng(
+            SEED + step * ACCUM + micro
+        )
+
+        s = (
+            step * ACCUM + micro
+        ) * QUERY_BATCH
+
+        query_indices = train_order[
+            s:s+QUERY_BATCH
+        ]
+
+        queries = []
+        products = []
+
+        for qi in query_indices:
+
+            positive = int(rob_targets[qi])
+
+            negatives = rob_sample_negatives(
+                qi, rng
+            )
+
+            ids = [
+                positive,
+                *negatives.tolist()
+            ]
+
+            queries.extend(
+                [rob_train_texts[qi]] * 4
+            )
+
+            products.extend([
+                rob_products[int(pi)]
+                for pi in ids
+            ])
+
+        inputs = rob_pack(
+            queries, products
+        )
+
+        with torch.autocast(
+            "cuda",
+            dtype=AMP_DTYPE
+        ):
+
+            logits = rob_model(
+                **inputs
+            ).logits.reshape(
+                QUERY_BATCH, 4
+            )
+
+            loss = rob_loss(logits)
+
+        assert torch.isfinite(loss).item()
+
+        scaler.scale(
+            loss / ACCUM
+        ).backward()
+
+        step_loss += (
+            loss.detach().item() / ACCUM
+        )
+
+    scaler.unscale_(optimizer)
+
+    torch.nn.utils.clip_grad_norm_(
+        rob_model.parameters(),
+        1.0
+    )
+
+    old_scale = scaler.get_scale()
+
+    scaler.step(optimizer)
+    scaler.update()
+
+    if scaler.get_scale() >= old_scale:
+        scheduler.step()
+
+    loss_history.append(step_loss)
+
+    if (step + 1) % 10 == 0:
+
+        progress.set_postfix({
+            "loss": round(
+                np.mean(loss_history[-20:]), 4
+            ),
+            "lr": f"{scheduler.get_last_lr()[0]:.2e}"
+        })
+
+    if (step + 1) % SAVE_EVERY == 0:
+
+        state = {
+            "step": step + 1,
+            "model": rob_model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "loss_history": loss_history,
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all()
+        }
+
+        tmp = CKPT_OUT / "latest.tmp.pt"
+
+        torch.save(state, tmp)
+        tmp.replace(latest_path)
+
+        del state
+
+        np.save(
+            ROB_OUT / "training_losses.npy",
+            np.asarray(loss_history)
+        )
+
+        print(
+            "\nCheckpoint saved:",
+            step + 1
+        )
+
+# ==================================================
+# 9. Final model save
+# ==================================================
+
+rob_model.save_pretrained(
+    MODEL_OUT,
+    safe_serialization=True
+)
+
+rob_tokenizer.save_pretrained(MODEL_OUT)
+
+np.save(
+    ROB_OUT / "training_losses.npy",
+    np.asarray(loss_history)
+)
+
+training_minutes = (
+    time.perf_counter() - start
+) / 60
+
+print("\nTraining: DONE")
+print("Training minutes:", training_minutes)
+
+if loss_history:
+
+    print(
+        "Initial loss:",
+        np.mean(loss_history[:20])
+    )
+
+    print(
+        "Final loss:",
+        np.mean(loss_history[-20:])
+    )
+
+# 학습용 GPU 메모리 해제
+del optimizer, scheduler, scaler
+
+rob_model.zero_grad(set_to_none=True)
+rob_model.gradient_checkpointing_disable()
+rob_model.eval()
+
+gc.collect()
+torch.cuda.empty_cache()
+
+# ==================================================
+# 10. Reusable inference function
+# ==================================================
+
+@torch.inference_mode()
+def rob_inference(
+    query_texts,
+    candidate_ids,
+    batch_size=32
+):
+
+    n, k = candidate_ids.shape
+
+    flat_ids = candidate_ids.reshape(-1)
+
+    result = np.empty(
+        n * k,
+        dtype=np.float32
+    )
+
+    for s in range(
+        0, len(flat_ids), batch_size
+    ):
+
+        e = min(
+            s + batch_size,
+            len(flat_ids)
+        )
+
+        queries = [
+            query_texts[i // k]
+            for i in range(s, e)
+        ]
+
+        products = [
+            rob_products[int(pi)]
+            for pi in flat_ids[s:e]
+        ]
+
+        inputs = rob_pack(
+            queries, products
+        )
+
+        with torch.autocast(
+            "cuda",
+            dtype=AMP_DTYPE
+        ):
+
+            logits = rob_model(
+                **inputs
+            ).logits
+
+        result[s:e] = (
+            logits.float()
+            .cpu()
+            .numpy()
+            .reshape(-1)
+        )
+
+    assert np.isfinite(result).all()
+
+    return result.reshape(n, k)
+
+# ==================================================
+# 11. Validation cache identity
+# ==================================================
+
+h = hashlib.sha256()
+
+with open(
+    MODEL_OUT / "model.safetensors",
+    "rb"
+) as f:
+
+    for chunk in iter(
+        lambda: f.read(8 * 1024**2), b""
+    ):
+        h.update(chunk)
+
+val_identity = {
+    "model_hash": h.hexdigest(),
+    "candidate_hash": rob_hash(
+        rob_val_candidates
+    ),
+    "query_index_hash": rob_hash(
+        rob_val_ix
+    ),
+    "precision": str(AMP_DTYPE),
+    "block_size": 50
+}
+
+val_meta = VAL_OUT / "identity.json"
+
+if val_meta.exists():
+
+    assert json.loads(
+        val_meta.read_text()
+    ) == val_identity
+
+else:
+
+    assert not list(
+        VAL_OUT.glob("block_*.npz")
+    )
+
+    val_meta.write_text(
+        json.dumps(val_identity, indent=2)
+    )
+
+# ==================================================
+# 12. Validation inference
+# ==================================================
+
+val_parts = []
+
+for s in tqdm(
+    range(0, 1000, 50),
+    desc="RoBERTa validation"
+):
+
+    e = min(s + 50, 1000)
+
+    path = VAL_OUT / f"block_{s:05d}.npz"
+
+    if path.exists():
+
+        with np.load(
+            path,
+            allow_pickle=False
+        ) as d:
+
+            assert np.array_equal(
+                d["ids"],
+                rob_val_candidates[s:e]
+            )
+
+            scores = d["scores"]
+
+            assert scores.shape == (
+                e-s, 100
+            )
+
+            assert np.isfinite(scores).all()
+
+    else:
+
+        scores = rob_inference(
+            rob_val_texts[s:e],
+            rob_val_candidates[s:e],
+            batch_size=32
+        )
+
+        tmp = path.with_suffix(".tmp.npz")
+
+        np.savez(
+            tmp,
+            ids=rob_val_candidates[s:e],
+            scores=scores
+        )
+
+        tmp.replace(path)
+
+    val_parts.append(scores)
+
+rob_logits = np.concatenate(
+    val_parts, axis=0
+)
+
+assert rob_logits.shape == (1000, 100)
+
+np.save(
+    ROB_OUT / "validation_logits.npy",
+    rob_logits
+)
+
+# ==================================================
+# 13. Standalone evaluation
+# ==================================================
+
+def rob_recall(ranked, k):
+
+    return float(
+        np.any(
+            ranked[:, :k]
+            == rob_val_targets[:, None],
+            axis=1
+        ).mean()
+    )
+
+rob_order = np.argsort(
+    -rob_logits,
+    axis=1,
+    kind="stable"
+)
+
+rob_ranked = np.take_along_axis(
+    rob_val_candidates,
+    rob_order,
+    axis=1
+)
+
+standalone = {
+    f"R@{k}": rob_recall(rob_ranked, k)
+    for k in [1, 5, 10, 20, 50, 100]
+}
+
+print("\n=== RoBERTa standalone ===")
+print(standalone)
+
+# ==================================================
+# 14. Complementarity
+# ==================================================
+
+base_hit = np.any(
+    rob_base_ranked[:, :10]
+    == rob_val_targets[:, None],
+    axis=1
+)
+
+rob_hit = np.any(
+    rob_ranked[:, :10]
+    == rob_val_targets[:, None],
+    axis=1
+)
+
+complementarity = {
+    "both": int((base_hit & rob_hit).sum()),
+    "E05_only": int((base_hit & ~rob_hit).sum()),
+    "RoBERTa_only": int((~base_hit & rob_hit).sum()),
+    "neither": int((~base_hit & ~rob_hit).sum()),
+    "oracle_R@10": float(
+        (base_hit | rob_hit).mean()
+    )
+}
+
+print("\n=== Complementarity ===")
+print(complementarity)
+
+# ==================================================
+# 15. Weighted RRF fusion
+# ==================================================
+
+def rob_rrf(base, new, c, w):
+
+    union = np.union1d(base, new)
+
+    scores = np.zeros(
+        len(union),
+        dtype=np.float64
+    )
+
+    scores[np.searchsorted(union, base)] += (
+        (1-w)
+        / (c + np.arange(1, len(base)+1))
+    )
+
+    scores[np.searchsorted(union, new)] += (
+        w
+        / (c + np.arange(1, len(new)+1))
+    )
+
+    order = np.argsort(
+        -scores,
+        kind="stable"
+    )
+
+    return union[order][:200]
+
+results = []
+
+best_config = {
+    "method": "E05_control",
+    "R@10": rob_recall(
+        rob_base_ranked, 10
+    )
+}
+
+best_ranked = rob_base_ranked.copy()
+
+for c in [10, 30, 60]:
+
+    for w in [
+        0.05, 0.10, 0.15,
+        0.20, 0.25, 0.30,
+        0.40, 0.50
+    ]:
+
+        fused = np.stack([
+            rob_rrf(
+                rob_base_ranked[i],
+                rob_ranked[i],
+                c, w
+            )
+            for i in range(1000)
+        ])
+
+        result = {
+            "method": "E05_RoBERTa_RRF",
+            "c": c,
+            "roberta_weight": w,
+            **{
+                f"R@{k}": rob_recall(fused, k)
+                for k in [1, 5, 10, 20, 50]
+            }
+        }
+
+        results.append(result)
+
+        if result["R@10"] > best_config["R@10"]:
+
+            best_config = result.copy()
+            best_ranked = fused.copy()
+
+rob_fusion_df = pd.DataFrame(
+    results
+).sort_values(
+    "R@10",
+    ascending=False
+)
+
+display(rob_fusion_df.head(10))
+
+# ==================================================
+# 16. Save all results
+# ==================================================
+
+rob_fusion_df.to_csv(
+    ROB_OUT / "fusion_metrics.csv",
+    index=False
+)
+
+np.save(
+    ROB_OUT / "standalone_ranked.npy",
+    rob_ranked
+)
+
+np.save(
+    ROB_OUT / "best_ranked.npy",
+    best_ranked
+)
+
+(ROB_OUT / "best_config.json").write_text(
+    json.dumps(best_config, indent=2)
+)
+
+final_hit = np.any(
+    best_ranked[:, :10]
+    == rob_val_targets[:, None],
+    axis=1
+)
+
+summary = {
+    "baseline_R@10": float(base_hit.mean()),
+    "standalone": standalone,
+    "best_config": best_config,
+    "improvement": (
+        best_config["R@10"]
+        - float(base_hit.mean())
+    ),
+    "recovered": int(
+        (~base_hit & final_hit).sum()
+    ),
+    "lost": int(
+        (base_hit & ~final_hit).sum()
+    ),
+    "complementarity": complementarity,
+    "elapsed_minutes": (
+        time.perf_counter() - start
+    ) / 60
+}
+
+(ROB_OUT / "summary.json").write_text(
+    json.dumps(summary, indent=2)
+)
+
+print("\n=== RoBERTa FINAL SUMMARY ===")
+
+for key, value in summary.items():
+    print(key, ":", value)
+
+print("Saved directory:", ROB_OUT)
+print("RoBERTa CE V1: DONE")
+
+
+
+
+
+# Original Untitled.ipynb cell 226
+import torch
+
+# RoBERTa pair tokenizer 수정
+def rob_pack(queries, products):
+
+    q_ids = rob_tokenizer(
+        queries,
+        add_special_tokens=False,
+        truncation=True,
+        max_length=Q_LEN,
+        verbose=False
+    )["input_ids"]
+
+    p_ids = rob_tokenizer(
+        products,
+        add_special_tokens=False,
+        truncation=True,
+        max_length=P_LEN,
+        verbose=False
+    )["input_ids"]
+
+    bos = rob_tokenizer.bos_token_id
+    eos = rob_tokenizer.eos_token_id
+
+    encoded = []
+
+    for q, p in zip(q_ids, p_ids):
+
+        # RoBERTa의 공식 pair 입력 구조
+        ids = [bos] + q + [eos, eos] + p + [eos]
+
+        assert len(ids) <= MAX_LEN
+
+        encoded.append({
+            "input_ids": ids,
+            "attention_mask": [1] * len(ids)
+        })
+
+    batch = rob_tokenizer.pad(
+        encoded,
+        padding=True,
+        pad_to_multiple_of=8,
+        return_tensors="pt"
+    )
+
+    return {
+        k: v.to(DEVICE)
+        for k, v in batch.items()
+    }
+
+
+# ==========================================
+# 기능 검증
+# ==========================================
+
+sample = rob_pack(
+    rob_train_texts[:2],
+    [rob_products[int(i)] for i in rob_targets[:2]]
+)
+
+assert sample["input_ids"].shape[0] == 2
+assert sample["input_ids"].shape[1] <= MAX_LEN
+
+rob_model.eval()
+
+with torch.no_grad():
+    with torch.autocast("cuda", dtype=AMP_DTYPE):
+        output = rob_model(**sample).logits
+
+assert output.shape == (2, 1)
+assert torch.isfinite(output).all()
+
+del sample, output
+
+rob_model.train()
+optimizer.zero_grad(set_to_none=True)
+
+print("Tokenizer compatibility: PASS")
+print("Model forward: PASS")
+
+# ==========================================
+# 기존 학습 코드 자동 재개
+# ==========================================
+
+source = In[7]
+
+marker = "# 8. Training\n"
+
+assert marker in source
+
+resume_code = source[source.index(marker):]
+
+print("Resuming RoBERTa training...")
+
+exec(compile(resume_code, "rob_resume", "exec"))
+
+
+
+
+# Original Untitled.ipynb cell 228
+
+import gc
+import json
+import time
+import hashlib
+import numpy as np
+import pandas as pd
+import torch
+
+from pathlib import Path
+from tqdm.auto import tqdm
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+E05_OUT = ROOT / "DATA304_E05_submission"
+ROB_OUT = ROOT / "DATA304_RoBERTa_CE_private"
+
+SUB_OUT = ROOT / "DATA304_RoBERTa_submission"
+BATCH_OUT = SUB_OUT / "test_batches"
+
+SUB_OUT.mkdir(exist_ok=True)
+BATCH_OUT.mkdir(exist_ok=True)
+
+N_TEST = 19858
+TOP_K = 100
+BLOCK_SIZE = 50
+BATCH_SIZE = 32
+
+RRF_C = 60
+ROB_WEIGHT = 0.15
+
+start = time.perf_counter()
+
+# ==========================================
+# 1. 기존 E05 결과 재사용
+# ==========================================
+
+base_ranked = np.load(
+    E05_OUT / "e05_final_top200.npy"
+)
+
+hybrid_ids = np.load(
+    E05_OUT / "v4_hybrid_ids.npy"
+)
+
+rob_test_candidates = (
+    hybrid_ids[:, :TOP_K]
+    .astype(np.int32)
+    .copy()
+)
+
+assert base_ranked.shape == (N_TEST, 200)
+assert rob_test_candidates.shape == (N_TEST, 100)
+
+assert len(test_queries) == N_TEST
+assert len(cat) == 50000
+
+assert rob_test_candidates.min() >= 0
+assert rob_test_candidates.max() < len(cat)
+
+assert all(
+    len(np.unique(row)) == TOP_K
+    for row in rob_test_candidates
+)
+
+assert all(
+    len(np.unique(row)) == 200
+    for row in base_ranked
+)
+
+# 기존 BERT CE 후보와 동일한 순서인지 확인
+checked = 0
+
+for path in sorted(
+    (E05_OUT / "ce_batches").glob("*.npz")
+):
+
+    with np.load(path, allow_pickle=False) as d:
+
+        keys = [
+            k for k in d.files
+            if k in [
+                "ids", "candidate_ids",
+                "candidates", "top_ids"
+            ]
+        ]
+
+        if not keys:
+            continue
+
+        saved = d[keys[0]]
+
+        if saved.ndim != 2 or saved.shape[1] != 100:
+            continue
+
+        n = len(saved)
+
+        assert np.array_equal(
+            saved,
+            rob_test_candidates[checked:checked+n]
+        ), "Candidate alignment mismatch"
+
+        checked += n
+
+if checked:
+    assert checked == N_TEST
+    print("CE candidate alignment: PASS")
+else:
+    print(
+        "CE batch candidate IDs unavailable; "
+        "using V4 hybrid top100."
+    )
+
+# ==========================================
+# 2. Test preprocessing
+# ==========================================
+
+rob_test_texts = [
+    rob_query(row)
+    for row in test_queries
+]
+
+assert len(rob_test_texts) == N_TEST
+
+# ==========================================
+# 3. Model and cache identity
+# ==========================================
+
+rob_model.to("cuda")
+rob_model.eval()
+
+gc.collect()
+torch.cuda.empty_cache()
+
+def rob_submit_hash(a):
+    return hashlib.sha256(
+        np.ascontiguousarray(a).tobytes()
+    ).hexdigest()
+
+def rob_submit_text_hash(texts):
+
+    h = hashlib.sha256()
+
+    for text in texts:
+
+        b = text.encode("utf-8")
+        h.update(len(b).to_bytes(8, "little"))
+        h.update(b)
+
+    return h.hexdigest()
+
+model_path = (
+    ROB_OUT / "model/model.safetensors"
+)
+
+assert model_path.exists()
+
+h = hashlib.sha256()
+
+with open(model_path, "rb") as f:
+
+    for chunk in iter(
+        lambda: f.read(8 * 1024**2), b""
+    ):
+        h.update(chunk)
+
+identity = {
+    "model_hash": h.hexdigest(),
+    "candidate_hash": rob_submit_hash(
+        rob_test_candidates
+    ),
+    "query_hash": rob_submit_text_hash(
+        rob_test_texts
+    ),
+    "product_hash": rob_submit_text_hash(
+        rob_products
+    ),
+    "count": N_TEST,
+    "top_k": TOP_K,
+    "block_size": BLOCK_SIZE,
+    "batch_size": BATCH_SIZE,
+    "precision": str(AMP_DTYPE),
+    "query_length": Q_LEN,
+    "product_length": P_LEN
+}
+
+meta_path = SUB_OUT / "identity.json"
+
+if meta_path.exists():
+
+    assert json.loads(
+        meta_path.read_text()
+    ) == identity, "Cache identity mismatch"
+
+else:
+
+    assert not list(
+        BATCH_OUT.glob("block_*.npz")
+    )
+
+    meta_path.write_text(
+        json.dumps(identity, indent=2)
+    )
+
+# ==========================================
+# 4. Validation parity
+# ==========================================
+
+reference = np.load(
+    ROB_OUT / "validation_logits.npy"
+)
+
+check_logits = rob_inference(
+    rob_val_texts[:8],
+    rob_val_candidates[:8],
+    batch_size=BATCH_SIZE
+)
+
+mae = float(
+    np.abs(
+        check_logits - reference[:8]
+    ).mean()
+)
+
+print("Validation logit MAE:", mae)
+
+assert mae < 0.01, (
+    "Validation inference mismatch"
+)
+
+print("Validation parity: PASS")
+
+# ==========================================
+# 5. Test inference with automatic resume
+# ==========================================
+
+parts = []
+
+for s in tqdm(
+    range(0, N_TEST, BLOCK_SIZE),
+    desc="RoBERTa Test inference"
+):
+
+    e = min(s + BLOCK_SIZE, N_TEST)
+
+    path = BATCH_OUT / f"block_{s:05d}.npz"
+
+    if path.exists():
+
+        with np.load(
+            path,
+            allow_pickle=False
+        ) as d:
+
+            assert np.array_equal(
+                d["ids"],
+                rob_test_candidates[s:e]
+            )
+
+            logits = d["logits"]
+
+            assert logits.shape == (
+                e-s, TOP_K
+            )
+
+            assert np.isfinite(logits).all()
+
+    else:
+
+        logits = rob_inference(
+            rob_test_texts[s:e],
+            rob_test_candidates[s:e],
+            batch_size=BATCH_SIZE
+        )
+
+        assert logits.shape == (
+            e-s, TOP_K
+        )
+
+        assert np.isfinite(logits).all()
+
+        tmp = path.with_suffix(".tmp.npz")
+
+        np.savez(
+            tmp,
+            ids=rob_test_candidates[s:e],
+            logits=logits
+        )
+
+        tmp.replace(path)
+
+    parts.append(logits)
+
+rob_test_logits = np.concatenate(
+    parts, axis=0
+).astype(np.float32)
+
+assert rob_test_logits.shape == (
+    N_TEST, TOP_K
+)
+
+assert np.isfinite(rob_test_logits).all()
+
+np.save(
+    SUB_OUT / "roberta_test_logits.npy",
+    rob_test_logits
+)
+
+np.save(
+    SUB_OUT / "roberta_test_candidates.npy",
+    rob_test_candidates
+)
+
+print("RoBERTa Test inference: PASS")
+
+# ==========================================
+# 6. RoBERTa ranking
+# ==========================================
+
+rob_order = np.argsort(
+    -rob_test_logits,
+    axis=1,
+    kind="stable"
+)
+
+rob_test_ranked = np.take_along_axis(
+    rob_test_candidates,
+    rob_order,
+    axis=1
+)
+
+np.save(
+    SUB_OUT / "roberta_test_ranked.npy",
+    rob_test_ranked
+)
+
+# ==========================================
+# 7. Weighted RRF
+# ==========================================
+
+def submit_rrf(base, new, c=60, w=0.15):
+
+    union = np.union1d(base, new)
+
+    scores = np.zeros(
+        len(union),
+        dtype=np.float64
+    )
+
+    scores[np.searchsorted(union, base)] += (
+        (1-w)
+        / (c + np.arange(1, len(base)+1))
+    )
+
+    scores[np.searchsorted(union, new)] += (
+        w
+        / (c + np.arange(1, len(new)+1))
+    )
+
+    order = np.argsort(
+        -scores,
+        kind="stable"
+    )
+
+    return union[order][:200]
+
+# 기존 Validation 융합 재현
+val_rob_ranked = np.load(
+    ROB_OUT / "standalone_ranked.npy"
+)
+
+val_fused = np.stack([
+    submit_rrf(
+        rob_base_ranked[i],
+        val_rob_ranked[i],
+        RRF_C,
+        ROB_WEIGHT
+    )
+    for i in range(1000)
+])
+
+val_recall = np.any(
+    val_fused[:, :10]
+    == rob_val_targets[:, None],
+    axis=1
+).mean()
+
+assert abs(val_recall - 0.754) < 1e-8
+
+assert np.array_equal(
+    val_fused,
+    np.load(ROB_OUT / "best_ranked.npy")
+)
+
+print("Fusion validation R@10:", val_recall)
+print("Fusion parity: PASS")
+
+# Test fusion
+final_ranked = np.stack([
+    submit_rrf(
+        base_ranked[i],
+        rob_test_ranked[i],
+        RRF_C,
+        ROB_WEIGHT
+    )
+    for i in tqdm(
+        range(N_TEST),
+        desc="Final RRF"
+    )
+]).astype(np.int32)
+
+final_top10 = final_ranked[:, :10]
+
+assert final_ranked.shape == (N_TEST, 200)
+assert final_top10.shape == (N_TEST, 10)
+
+assert all(
+    len(np.unique(row)) == 10
+    for row in final_top10
+)
+
+np.save(
+    SUB_OUT / "final_top200.npy",
+    final_ranked
+)
+
+np.save(
+    SUB_OUT / "final_top10.npy",
+    final_top10
+)
+
+# ==========================================
+# 8. Kaggle CSV
+# ==========================================
+
+item_ids = np.asarray([
+    str(row["item_id"])
+    for row in cat
+])
+
+query_ids = [
+    str(row["query_id"])
+    for row in test_queries
+]
+
+columns = [
+    "query_id",
+    *[
+        f"item_id_{i}"
+        for i in range(1, 11)
+    ]
+]
+
+df = pd.DataFrame({
+    "query_id": query_ids
+})
+
+for j in range(10):
+
+    df[f"item_id_{j+1}"] = (
+        item_ids[final_top10[:, j]]
+    )
+
+# 기존 제출 파일과 형식 및 순서 검증
+previous = pd.read_csv(
+    E05_OUT / "2024320318_final.csv",
+    dtype=str,
+    keep_default_na=False
+)
+
+assert list(previous.columns) == columns
+assert list(df.columns) == columns
+
+assert df.shape == previous.shape
+assert df.shape == (N_TEST, 11)
+
+assert df["query_id"].tolist() == (
+    previous["query_id"].tolist()
+)
+
+assert df["query_id"].is_unique
+assert not df.isna().any().any()
+
+assert (
+    df.iloc[:, 1:].nunique(axis=1) == 10
+).all()
+
+csv_path = (
+    SUB_OUT / "2024320318_final.csv"
+)
+
+df.to_csv(csv_path, index=False)
+
+# 저장된 CSV 재검증
+saved = pd.read_csv(
+    csv_path,
+    dtype=str,
+    keep_default_na=False
+)
+
+assert saved.equals(df)
+
+changed = np.any(
+    final_top10 != base_ranked[:, :10],
+    axis=1
+)
+
+summary = {
+    "model": "E05_RoBERTa_RRF",
+    "validation_R@10": float(val_recall),
+    "rrf_c": RRF_C,
+    "roberta_weight": ROB_WEIGHT,
+    "e05_weight": 1-ROB_WEIGHT,
+    "test_queries": N_TEST,
+    "test_pairs": N_TEST * TOP_K,
+    "changed_queries": int(changed.sum()),
+    "changed_ratio": float(changed.mean()),
+    "elapsed_minutes": (
+        time.perf_counter() - start
+    ) / 60
+}
+
+(SUB_OUT / "submission_summary.json").write_text(
+    json.dumps(summary, indent=2)
+)
+
+print("\n=== FINAL SUBMISSION SUMMARY ===")
+
+for key, value in summary.items():
+    print(key, ":", value)
+
+print("CSV shape:", saved.shape)
+print("CSV size MiB:", csv_path.stat().st_size / 2**20)
+print("CSV path:", csv_path)
+print("CSV validation: PASS")
+print("SUBMISSION READY")
+
+
+

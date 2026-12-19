@@ -1,0 +1,2255 @@
+# Historical notebook source excerpts (not standalone executable scripts)
+
+
+# Original Untitled.ipynb cell 139
+from pathlib import Path
+import gc
+import torch
+import numpy as np
+import pandas as pd
+
+CE_V3_ROOT = (
+    Path(ROOT)
+    / "DATA304_CE_HN_v3_private"
+)
+
+CE_V3_MODELS = {
+    "CE_V3_01": "bce",
+    "CE_V3_02": "pairwise",
+    "CE_V3_03": "listwise"
+}
+
+gc.collect()
+torch.cuda.empty_cache()
+
+# 1. 체크포인트 검증
+print("=== CE V3 checkpoint audit ===")
+
+checkpoint_paths = {}
+audit_rows = []
+
+reference_state = ce_model.state_dict()
+
+for name, mode in CE_V3_MODELS.items():
+
+    path = (
+        CE_V3_ROOT
+        / "training"
+        / name
+        / "final_model.pt"
+    )
+
+    assert path.exists(), f"{name}: missing checkpoint"
+
+    state = torch.load(
+        path,
+        map_location="cpu",
+        weights_only=True
+    )
+
+    if "model" in state:
+        state = state["model"]
+
+    assert set(state.keys()) == set(
+        reference_state.keys()
+    ), f"{name}: parameter key mismatch"
+
+    shape_match = all(
+        state[k].shape == reference_state[k].shape
+        for k in state
+    )
+
+    finite = all(
+        torch.isfinite(v).all().item()
+        for v in state.values()
+        if torch.is_floating_point(v)
+    )
+
+    assert shape_match
+    assert finite
+
+    checkpoint_paths[name] = path
+
+    audit_rows.append({
+        "model": name,
+        "loss": mode,
+        "size_MB": round(
+            path.stat().st_size / 2**20, 2
+        ),
+        "shape_match": shape_match,
+        "finite_weights": finite,
+        "status": "PASS"
+    })
+
+    del state
+    gc.collect()
+
+display(pd.DataFrame(audit_rows))
+
+# 2. 추론에 필요한 변수 확인
+print("\n=== Inference variables ===")
+
+required = [
+    "ce_model",
+    "ce_tokenizer",
+    "ce_pack_v4",
+    "ce_inference_v4",
+    "ce_validation_texts",
+    "ce_products_original",
+    "ce_master_ids",
+    "ce_master_offsets",
+    "ce_master_logits",
+    "ltr_val_ix",
+    "val_targets_v4",
+    "rankings_v4",
+    "scores_v4"
+]
+
+missing = []
+
+for name in required:
+
+    exists = name in globals()
+
+    print(
+        name,
+        "PASS" if exists else "MISSING"
+    )
+
+    if not exists:
+        missing.append(name)
+
+# 3. 후보군 정렬 검증
+if not missing:
+
+    assert len(ce_validation_texts) == 1000
+    assert len(ce_products_original) == 50000
+
+    assert ce_master_ids.shape == (114816,)
+    assert ce_master_offsets.shape == (1001,)
+    assert ce_master_logits.shape == (114816,)
+
+    assert ce_master_offsets[0] == 0
+    assert ce_master_offsets[-1] == len(ce_master_ids)
+
+    assert np.all(
+        np.diff(ce_master_offsets) > 0
+    )
+
+    assert ce_master_ids.min() >= 0
+    assert ce_master_ids.max() < 50000
+
+    assert np.isfinite(
+        ce_master_logits
+    ).all()
+
+    assert np.array_equal(
+        gold[ltr_val_ix],
+        val_targets_v4
+    )
+
+    duplicate_count = 0
+
+    for i in range(1000):
+
+        s = ce_master_offsets[i]
+        e = ce_master_offsets[i + 1]
+
+        ids = ce_master_ids[s:e]
+
+        duplicate_count += (
+            len(ids) - len(np.unique(ids))
+        )
+
+    assert duplicate_count == 0
+
+    print("\n=== Candidate audit ===")
+    print("Validation queries:", 1000)
+    print("Total pairs:", len(ce_master_ids))
+    print(
+        "Average candidates:",
+        len(ce_master_ids) / 1000
+    )
+    print("Duplicate candidates:", duplicate_count)
+    print("Target alignment: PASS")
+    print("Candidate audit: PASS")
+
+else:
+    print("\nMissing variables:", missing)
+    print("Variable recovery required")
+
+# 4. GPU 및 저장 공간
+import shutil
+
+free, total = torch.cuda.mem_get_info()
+
+print("\n=== Resources ===")
+print("GPU:", torch.cuda.get_device_name(0))
+print("Free VRAM GiB:", round(free / 2**30, 2))
+print(
+    "Free disk GiB:",
+    round(shutil.disk_usage(ROOT).free / 2**30, 2)
+)
+
+print("\nCheckpoint audit: PASS")
+
+if not missing:
+    print("CE V3 inference preparation: PASS")
+else:
+    print("CE V3 inference preparation: INCOMPLETE")
+
+
+
+
+# Original Untitled.ipynb cell 143
+import gc
+import time
+import json
+import hashlib
+import numpy as np
+import pandas as pd
+import torch
+
+from pathlib import Path
+from tqdm.auto import tqdm
+
+CE_V3_ROOT = (
+    Path(ROOT)
+    / "DATA304_CE_HN_v3_private"
+)
+
+CE_V3_INFER = (
+    CE_V3_ROOT / "inference_v1"
+)
+
+CE_V3_INFER.mkdir(
+    parents=True, exist_ok=True
+)
+
+CE_V3_KEYS = [
+    "CE_V3_01",
+    "CE_V3_02",
+    "CE_V3_03"
+]
+
+QUERY_BATCH = 50
+PAIR_BATCH = 16
+
+def file_sha256(path):
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        for chunk in iter(
+            lambda: f.read(8 * 1024 * 1024),
+            b""
+        ):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def array_sha256(a):
+    return hashlib.sha256(
+        np.ascontiguousarray(a).tobytes()
+    ).hexdigest()
+
+
+def atomic_npy(path, arr):
+    tmp = path.with_suffix(".tmp")
+
+    with open(tmp, "wb") as f:
+        np.save(f, arr)
+
+    tmp.replace(path)
+
+
+# 기존 후보군 및 데이터 검증
+assert len(ce_validation_texts) == 1000
+assert len(ce_products_original) == 50000
+
+assert ce_master_ids.shape == (114816,)
+assert ce_master_offsets.shape == (1001,)
+assert ce_master_offsets[-1] == len(ce_master_ids)
+
+assert len(val_targets_v4) == 1000
+
+assert np.array_equal(
+    val_targets_v4,
+    gold[ltr_val_ix]
+)
+
+# 추론 결과 재사용 시 동일성 검증
+common_identity = {
+    "candidate_hash": array_sha256(
+        ce_master_ids
+    ),
+    "offset_hash": array_sha256(
+        ce_master_offsets
+    ),
+    "validation_hash": array_sha256(
+        ltr_val_ix
+    ),
+    "query_hash": hashlib.sha256(
+        json.dumps(
+            ce_validation_texts,
+            ensure_ascii=False
+        ).encode()
+    ).hexdigest(),
+    "product_hash": hashlib.sha256(
+        json.dumps(
+            ce_products_original,
+            ensure_ascii=False
+        ).encode()
+    ).hexdigest(),
+    "query_length": 320,
+    "product_length": 189,
+    "pair_batch": PAIR_BATCH,
+    "query_batch": QUERY_BATCH,
+    "precision": "fp16"
+}
+
+
+@torch.inference_mode()
+def infer_ce_v3_pairs(
+    model,
+    query_texts,
+    candidate_ids
+):
+
+    outputs = []
+
+    for s in range(
+        0, len(candidate_ids), PAIR_BATCH
+    ):
+
+        e = min(
+            s + PAIR_BATCH,
+            len(candidate_ids)
+        )
+
+        inputs = ce_pack_v4(
+            query_texts[s:e],
+            [
+                ce_products_original[int(pid)]
+                for pid in candidate_ids[s:e]
+            ]
+        )
+
+        with torch.autocast(
+            "cuda",
+            dtype=torch.float16
+        ):
+            logits = model(inputs)
+
+        outputs.append(
+            logits.float().cpu().numpy()
+        )
+
+        del inputs, logits
+
+    result = np.concatenate(outputs)
+
+    assert np.isfinite(result).all()
+
+    return result
+
+
+def run_ce_v3_inference(experiment):
+
+    start = time.perf_counter()
+
+    checkpoint = (
+        CE_V3_ROOT
+        / "training"
+        / experiment
+        / "final_model.pt"
+    )
+
+    assert checkpoint.exists()
+
+    out = CE_V3_INFER / experiment
+
+    out.mkdir(
+        parents=True, exist_ok=True
+    )
+
+    identity = {
+        **common_identity,
+        "experiment": experiment,
+        "model_hash": file_sha256(checkpoint)
+    }
+
+    identity_path = out / "identity.json"
+
+    if identity_path.exists():
+
+        saved = json.loads(
+            identity_path.read_text()
+        )
+
+        assert saved == identity, (
+            "Inference identity mismatch"
+        )
+
+    else:
+
+        assert not list(out.glob("*.npy")), (
+            "Unverified cached inference files"
+        )
+
+        identity_path.write_text(
+            json.dumps(identity, indent=2)
+        )
+
+    # 학습된 모델 불러오기
+    state = torch.load(
+        checkpoint,
+        map_location="cpu",
+        weights_only=True
+    )
+
+    ce_model.load_state_dict(
+        state,
+        strict=True
+    )
+
+    del state
+
+    ce_model.to("cuda")
+    ce_model.eval()
+
+    ce_model.enc.gradient_checkpointing_disable()
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    all_logits = np.empty(
+        len(ce_master_ids),
+        dtype=np.float32
+    )
+
+    reused = 0
+    computed = 0
+
+    for qs in tqdm(
+        range(0, 1000, QUERY_BATCH),
+        desc=experiment
+    ):
+
+        qe = min(
+            qs + QUERY_BATCH, 1000
+        )
+
+        ps = int(ce_master_offsets[qs])
+        pe = int(ce_master_offsets[qe])
+
+        path = out / f"logits_{qs:04d}.npy"
+
+        if path.exists():
+
+            block = np.load(path)
+
+            assert block.shape == (pe - ps,)
+            assert np.isfinite(block).all()
+
+            reused += 1
+
+        else:
+
+            query_texts = []
+
+            for i in range(qs, qe):
+
+                count = int(
+                    ce_master_offsets[i + 1]
+                    - ce_master_offsets[i]
+                )
+
+                query_texts.extend(
+                    [ce_validation_texts[i]]
+                    * count
+                )
+
+            candidate_ids = (
+                ce_master_ids[ps:pe]
+            )
+
+            assert len(query_texts) == len(
+                candidate_ids
+            )
+
+            block = infer_ce_v3_pairs(
+                ce_model,
+                query_texts,
+                candidate_ids
+            )
+
+            assert block.shape == (pe - ps,)
+
+            atomic_npy(path, block)
+
+            computed += 1
+
+        all_logits[ps:pe] = block
+
+    assert np.isfinite(all_logits).all()
+
+    atomic_npy(
+        out / "all_logits.npy",
+        all_logits
+    )
+
+    elapsed = time.perf_counter() - start
+
+    summary = {
+        "experiment": experiment,
+        "queries": 1000,
+        "pairs": len(all_logits),
+        "computed_blocks": computed,
+        "reused_blocks": reused,
+        "mean_logit": float(
+            all_logits.mean()
+        ),
+        "std_logit": float(
+            all_logits.std()
+        ),
+        "seconds": round(elapsed, 2),
+        "status": "PASS"
+    }
+
+    (out / "inference_summary.json").write_text(
+        json.dumps(summary, indent=2)
+    )
+
+    return all_logits, summary
+
+
+# 세 모델 순차 추론
+ce_v3_logits = {}
+ce_v3_inference_results = []
+
+for experiment in CE_V3_KEYS:
+
+    logits, summary = run_ce_v3_inference(
+        experiment
+    )
+
+    ce_v3_logits[experiment] = logits
+
+    ce_v3_inference_results.append(
+        summary
+    )
+
+    pd.DataFrame(
+        ce_v3_inference_results
+    ).to_csv(
+        CE_V3_INFER / "inference_results.csv",
+        index=False
+    )
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+display(
+    pd.DataFrame(
+        ce_v3_inference_results
+    )
+)
+
+print("\nCE V3 inference: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 149
+import json
+import hashlib
+import shutil
+import numpy as np
+
+from pathlib import Path
+from datetime import datetime
+
+ROOT = Path(ROOT)
+
+SOURCE = ROOT / "DATA304_CE_HN_v3_private"
+
+BACKUP = (
+    ROOT
+    / "DATA304_CE_V3_backup_private"
+    / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+)
+
+BACKUP.mkdir(parents=True, exist_ok=False)
+
+
+def file_sha256(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024), b""
+        ):
+            h.update(block)
+
+    return h.hexdigest()
+
+
+# 1. 평가 및 오류 분석 결과 백업
+for name in [
+    "evaluation_v1",
+    "error_analysis_v1",
+    "mining"
+]:
+
+    src = SOURCE / name
+
+    assert src.is_dir(), str(src)
+
+    shutil.copytree(
+        src,
+        BACKUP / name
+    )
+
+
+# 2. 주요 배열 백업
+arrays = {
+    "ce_master_ids": ce_master_ids,
+    "ce_master_offsets": ce_master_offsets,
+    "validation_targets": val_targets_v4,
+    "validation_indices": ltr_val_ix,
+    "best_ranked_v3": best_ranked_v3,
+    "best_ranked_v4_ce": best_ranked_v4_ce
+}
+
+for key, arr in arrays.items():
+
+    np.save(
+        BACKUP / f"{key}.npy",
+        np.asarray(arr)
+    )
+
+
+# 3. CE 추론 점수 백업
+for key, arr in ce_all_logits.items():
+
+    arr = np.asarray(arr)
+
+    assert arr.shape == (114816,)
+    assert np.isfinite(arr).all()
+
+    np.save(
+        BACKUP / f"{key}_logits.npy",
+        arr
+    )
+
+
+# 4. 기존 V4 순위 및 점수 백업
+for key in rankings_v4:
+
+    np.save(
+        BACKUP / f"{key}_rankings.npy",
+        rankings_v4[key]
+    )
+
+    np.save(
+        BACKUP / f"{key}_scores.npy",
+        scores_v4[key]
+    )
+
+
+# 5. 모델 체크포인트 확인
+model_manifest = {}
+
+for key in [
+    "CE_V3_01",
+    "CE_V3_02",
+    "CE_V3_03"
+]:
+
+    folder = SOURCE / "training" / key
+    path = folder / "final_model.pt"
+
+    assert path.is_file()
+    assert path.stat().st_size > 0
+
+    model_manifest[key] = {
+        "path": str(path.relative_to(ROOT)),
+        "bytes": path.stat().st_size,
+        "sha256": file_sha256(path)
+    }
+
+    dst = BACKUP / "training" / key
+    dst.mkdir(parents=True, exist_ok=True)
+
+    for name in [
+        "training_summary.json",
+        "training_losses.npy"
+    ]:
+
+        src = folder / name
+
+        assert src.is_file()
+
+        shutil.copy2(src, dst / name)
+
+
+# 6. 성능 재검증
+r10 = float(
+    (
+        best_ranked_v3[:, :10]
+        == val_targets_v4[:, None]
+    ).any(axis=1).mean()
+)
+
+assert np.isclose(r10, 0.739)
+
+assert np.array_equal(
+    np.load(BACKUP / "best_ranked_v3.npy"),
+    best_ranked_v3
+)
+
+
+# 7. 백업 파일 해시 기록
+files = {}
+
+for path in sorted(BACKUP.rglob("*")):
+
+    if path.is_file():
+
+        files[str(path.relative_to(BACKUP))] = {
+            "bytes": path.stat().st_size,
+            "sha256": file_sha256(path)
+        }
+
+
+manifest = {
+    "validation_queries": 1000,
+    "best_R10": r10,
+    "models": model_manifest,
+    "files": files
+}
+
+with open(
+    BACKUP / "manifest.json",
+    "w",
+    encoding="utf-8"
+) as f:
+
+    json.dump(
+        manifest,
+        f,
+        indent=2,
+        ensure_ascii=False
+    )
+
+
+# 8. 백업 무결성 검사
+for name, info in files.items():
+
+    path = BACKUP / name
+
+    assert path.stat().st_size == info["bytes"]
+    assert file_sha256(path) == info["sha256"]
+
+
+size = sum(
+    p.stat().st_size
+    for p in BACKUP.rglob("*")
+    if p.is_file()
+)
+
+print("=== CE V3 backup ===")
+print("Path:", BACKUP)
+print("Saved files:", len(files) + 1)
+print("Backup size MB:", round(size / 2**20, 2))
+print("Best R@10:", r10)
+
+print(
+    "Free disk GiB:",
+    round(shutil.disk_usage(ROOT).free / 2**30, 2)
+)
+
+print("Backup verification: PASS")
+
+
+
+
+# Original Untitled.ipynb cell 175
+import numpy as np
+import pandas as pd
+import torch
+import time
+import gc
+import json
+import hashlib
+import os
+
+from pathlib import Path
+from tqdm.auto import tqdm
+
+start_v6 = time.perf_counter()
+
+# ==========================================
+# 1. 추론 설정
+# ==========================================
+
+V6_CE_BATCH_SIZE = 16
+V6_CE_BLOCK_SIZE = 50
+
+V6_CE_OUT = Path(V6_OUT) / "ce_inference"
+V6_CE_OUT.mkdir(parents=True, exist_ok=True)
+
+V6_CE_CHECKPOINT = (
+    Path(ROOT)
+    / "DATA304_CE_HN_v3_private"
+    / "training"
+    / "CE_V3_03"
+    / "final_model.pt"
+)
+
+assert V6_CE_CHECKPOINT.exists()
+
+assert top_ids_v6.shape == (4000, 100)
+assert ce_logits_v6.shape == (4000, 100)
+
+assert np.isfinite(
+    ce_logits_v6[3000:]
+).all()
+
+# 기존 validation 점수 보존
+validation_before_v6 = (
+    ce_logits_v6[3000:].copy()
+)
+
+# ==========================================
+# 2. 모델 및 후보군 식별 정보
+# ==========================================
+
+def file_hash_v6(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        for chunk in iter(
+            lambda: f.read(1024 * 1024),
+            b""
+        ):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def array_hash_v6(arr):
+
+    arr = np.ascontiguousarray(arr)
+
+    return hashlib.sha256(
+        arr.tobytes()
+    ).hexdigest()
+
+
+# 리뷰 원문은 출력하지 않고 해시만 계산
+query_hash_v6 = hashlib.sha256()
+
+for idx in ix_v5:
+
+    text = " ".join(
+        train[int(idx)]["reviews"]
+    )
+
+    query_hash_v6.update(
+        text.encode("utf-8")
+    )
+    query_hash_v6.update(b"\x00")
+
+
+identity_v6 = {
+    "model": "CE_V3_03",
+    "checkpoint_hash": file_hash_v6(
+        V6_CE_CHECKPOINT
+    ),
+    "candidate_hash": array_hash_v6(
+        top_ids_v6
+    ),
+    "index_hash": array_hash_v6(
+        ix_v5
+    ),
+    "query_hash": query_hash_v6.hexdigest(),
+    "validation_score_hash": array_hash_v6(
+        validation_before_v6
+    ),
+    "batch_size": V6_CE_BATCH_SIZE,
+    "block_size": V6_CE_BLOCK_SIZE,
+    "training_queries": 3000,
+    "top_k": 100
+}
+
+identity_path_v6 = (
+    V6_CE_OUT / "identity.json"
+)
+
+if identity_path_v6.exists():
+
+    with open(identity_path_v6) as f:
+
+        saved_identity_v6 = json.load(f)
+
+    assert saved_identity_v6 == identity_v6, (
+        "Cached inference identity mismatch"
+    )
+
+else:
+
+    with open(identity_path_v6, "w") as f:
+
+        json.dump(
+            identity_v6,
+            f,
+            indent=2
+        )
+
+print("Inference identity: PASS")
+
+# ==========================================
+# 3. Listwise CE 모델 로딩
+# ==========================================
+
+gc.collect()
+torch.cuda.empty_cache()
+
+state_v6 = torch.load(
+    V6_CE_CHECKPOINT,
+    map_location="cpu",
+    weights_only=True
+)
+
+ce_model.load_state_dict(
+    state_v6,
+    strict=True
+)
+
+del state_v6
+
+ce_model = ce_model.to("cuda")
+ce_model.eval()
+
+gc.collect()
+torch.cuda.empty_cache()
+
+print("CE_V3_03 loading: PASS")
+
+# ==========================================
+# 4. 기존 검증 점수 재현 검사
+# ==========================================
+
+parity_queries_v6 = []
+parity_ids_v6 = []
+
+for i in range(4):
+
+    parity_queries_v6.extend(
+        [ce_validation_texts[i]] * 100
+    )
+
+    parity_ids_v6.extend(
+        top_ids_v6[3000 + i].tolist()
+    )
+
+parity_pred_v6 = ce_inference_v4(
+    parity_queries_v6,
+    parity_ids_v6,
+    batch_size=V6_CE_BATCH_SIZE
+).reshape(4, 100)
+
+parity_ref_v6 = (
+    validation_before_v6[:4]
+)
+
+parity_mae_v6 = float(
+    np.abs(
+        parity_pred_v6 - parity_ref_v6
+    ).mean()
+)
+
+parity_max_v6 = float(
+    np.abs(
+        parity_pred_v6 - parity_ref_v6
+    ).max()
+)
+
+parity_corr_v6 = float(
+    np.corrcoef(
+        parity_pred_v6.ravel(),
+        parity_ref_v6.ravel()
+    )[0, 1]
+)
+
+print("\n=== CE V6 inference parity ===")
+print("Compared pairs: 400")
+print("MAE:", parity_mae_v6)
+print("Max error:", parity_max_v6)
+print("Correlation:", parity_corr_v6)
+
+assert parity_mae_v6 <= 0.005
+assert parity_max_v6 <= 0.05
+assert parity_corr_v6 >= 0.9999
+
+print("Inference parity: PASS")
+
+# ==========================================
+# 5. 학습 쿼리 텍스트 복원
+# ==========================================
+
+v6_train_query_texts = [
+    " ".join(
+        train[int(idx)]["reviews"]
+    )
+    for idx in ix_v5[:3000]
+]
+
+assert len(v6_train_query_texts) == 3000
+
+# 학습/검증 전처리 일치 확인
+assert all(
+    " ".join(train[int(idx)]["reviews"])
+    == ce_validation_texts[i]
+    for i, idx in enumerate(ix_v5[3000:])
+), "Query preprocessing mismatch"
+
+print("Query preprocessing: PASS")
+
+# ==========================================
+# 6. 안전한 중간 저장 함수
+# ==========================================
+
+def atomic_save_v6(path, arr):
+
+    temp = path.with_suffix(".tmp")
+
+    with open(temp, "wb") as f:
+
+        np.save(f, arr)
+
+    os.replace(temp, path)
+
+
+# ==========================================
+# 7. 학습 데이터 CE 추론
+# ==========================================
+
+computed_blocks_v6 = 0
+reused_blocks_v6 = 0
+
+inference_start_v6 = time.perf_counter()
+
+for s in tqdm(
+    range(0, 3000, V6_CE_BLOCK_SIZE),
+    desc="V6 training CE inference"
+):
+
+    e = min(
+        s + V6_CE_BLOCK_SIZE,
+        3000
+    )
+
+    block_path = (
+        V6_CE_OUT
+        / f"train_{s:04d}_{e:04d}.npy"
+    )
+
+    expected_shape = (
+        e - s,
+        100
+    )
+
+    if block_path.exists():
+
+        block_logits = np.load(
+            block_path,
+            allow_pickle=False
+        )
+
+        assert (
+            block_logits.shape
+            == expected_shape
+        )
+
+        assert (
+            block_logits.dtype
+            == np.float32
+        )
+
+        assert np.isfinite(
+            block_logits
+        ).all()
+
+        reused_blocks_v6 += 1
+
+    else:
+
+        block_queries = []
+        block_ids = []
+
+        for qi in range(s, e):
+
+            block_queries.extend(
+                [v6_train_query_texts[qi]]
+                * 100
+            )
+
+            block_ids.extend(
+                top_ids_v6[qi].tolist()
+            )
+
+        block_logits = ce_inference_v4(
+            block_queries,
+            block_ids,
+            batch_size=V6_CE_BATCH_SIZE
+        ).reshape(
+            expected_shape
+        ).astype(np.float32)
+
+        assert np.isfinite(
+            block_logits
+        ).all()
+
+        atomic_save_v6(
+            block_path,
+            block_logits
+        )
+
+        computed_blocks_v6 += 1
+
+        del block_queries, block_ids
+
+    ce_logits_v6[s:e] = block_logits
+
+    del block_logits
+
+
+inference_seconds_v6 = (
+    time.perf_counter()
+    - inference_start_v6
+)
+
+# ==========================================
+# 8. 최종 무결성 검사
+# ==========================================
+
+assert ce_logits_v6.shape == (4000, 100)
+
+assert np.isfinite(
+    ce_logits_v6
+).all()
+
+assert np.array_equal(
+    ce_logits_v6[3000:],
+    validation_before_v6
+)
+
+assert (
+    computed_blocks_v6
+    + reused_blocks_v6
+    == 60
+)
+
+atomic_save_v6(
+    Path(V6_OUT) / "ce_logits.npy",
+    ce_logits_v6
+)
+
+# ==========================================
+# 9. 결과 기록
+# ==========================================
+
+summary_v6 = {
+    "model": "CE_V3_03",
+    "training_queries": 3000,
+    "validation_queries": 1000,
+    "training_pairs": 300000,
+    "validation_pairs": 100000,
+    "total_pairs": 400000,
+    "computed_blocks": computed_blocks_v6,
+    "reused_blocks": reused_blocks_v6,
+    "train_mean_logit": float(
+        ce_logits_v6[:3000].mean()
+    ),
+    "train_std_logit": float(
+        ce_logits_v6[:3000].std()
+    ),
+    "val_mean_logit": float(
+        ce_logits_v6[3000:].mean()
+    ),
+    "val_std_logit": float(
+        ce_logits_v6[3000:].std()
+    ),
+    "parity_mae": parity_mae_v6,
+    "parity_correlation": parity_corr_v6,
+    "inference_seconds": round(
+        inference_seconds_v6, 2
+    ),
+    "total_seconds": round(
+        time.perf_counter() - start_v6,
+        2
+    )
+}
+
+with open(
+    V6_CE_OUT / "inference_summary.json",
+    "w"
+) as f:
+
+    json.dump(
+        summary_v6,
+        f,
+        indent=2
+    )
+
+print("\n=== V6 CE inference summary ===")
+
+for key, value in summary_v6.items():
+
+    print(f"{key}: {value}")
+
+print("Final shape:", ce_logits_v6.shape)
+print("Validation score integrity: PASS")
+print("Finite values: PASS")
+print("Checkpoint saving: PASS")
+print("V6 CE inference: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 177
+import os
+import time
+import json
+import hashlib
+import numpy as np
+import torch
+
+from pathlib import Path
+from tqdm.auto import tqdm
+
+# ============================================================
+# 1. 기본 설정
+# ============================================================
+
+ROOT = Path("/home/ec2-user/SageMaker")
+
+V6_CE_OUT = ROOT / "DATA304_LTR_V6_CE_recovery_private"
+V6_CE_OUT.mkdir(parents=True, exist_ok=True)
+
+CE_CHECKPOINT_V6 = (
+    ROOT
+    / "DATA304_CE_HN_v3_private"
+    / "training"
+    / "CE_V3_03"
+    / "final_model.pt"
+)
+
+BATCH_SIZE_V6 = 16
+BLOCK_SIZE_V6 = 50
+
+N_TRAIN_V6 = 3000
+N_VAL_V6 = 1000
+N_TOTAL_V6 = 4000
+TOP_K_V6 = 100
+
+start_v6 = time.time()
+
+assert CE_CHECKPOINT_V6.exists()
+
+required = [
+    "train",
+    "ix_v5",
+    "reviews_original",
+    "ce_validation_texts",
+    "ce_products_original",
+    "ce_model",
+    "ce_inference_v4",
+    "ce_logits_v6",
+    "ce_master_ids_v5",
+    "ce_master_offsets_v5",
+    "ce_listwise_logits_v5",
+    "rankings_v4",
+    "gold"
+]
+
+for name in required:
+    assert name in globals(), f"Missing variable: {name}"
+
+assert len(ix_v5) == N_TOTAL_V6
+assert len(ce_products_original) == 50000
+assert callable(reviews_original)
+
+# ============================================================
+# 2. 기존 CE 전처리 복구
+# ============================================================
+
+ce_query_texts_v6 = []
+query_hash_v6 = hashlib.sha256()
+
+for idx in ix_v5:
+
+    group = reviews_original(train[int(idx)])
+
+    assert len(group) == 5
+    assert all(isinstance(r, str) for r in group)
+
+    text = " ".join(group)
+
+    ce_query_texts_v6.append(text)
+
+    query_hash_v6.update(text.encode("utf-8"))
+    query_hash_v6.update(b"\x00")
+
+assert len(ce_query_texts_v6) == N_TOTAL_V6
+
+assert (
+    ce_query_texts_v6[N_TRAIN_V6:]
+    == list(ce_validation_texts)
+)
+
+print("V6 query preprocessing: PASS")
+print("Validation preprocessing parity: PASS")
+
+# ============================================================
+# 3. 기존 V6 후보군 복구
+# ============================================================
+
+expected_val_candidates = np.asarray(
+    rankings_v4["V4_02"][:, :TOP_K_V6]
+)
+
+candidate_options_v6 = []
+
+for name, obj in list(globals().items()):
+
+    if not isinstance(obj, np.ndarray):
+        continue
+
+    if obj.shape != (N_TOTAL_V6, TOP_K_V6):
+        continue
+
+    if not np.issubdtype(obj.dtype, np.integer):
+        continue
+
+    if not np.array_equal(
+        obj[N_TRAIN_V6:],
+        expected_val_candidates
+    ):
+        continue
+
+    candidate_options_v6.append((name, obj))
+
+assert candidate_options_v6, (
+    "V6 candidate array not found. "
+    "Run the previous candidate generation cell."
+)
+
+candidate_name_v6, candidate_array_v6 = (
+    candidate_options_v6[0]
+)
+
+# 여러 후보 변수가 존재한다면 모두 동일한지 검사
+for name, arr in candidate_options_v6:
+
+    assert np.array_equal(
+        arr, candidate_array_v6
+    ), f"Ambiguous candidate array: {name}"
+
+ce_candidates_recovered_v6 = np.asarray(
+    candidate_array_v6,
+    dtype=np.int32
+).copy()
+
+assert ce_candidates_recovered_v6.min() >= 0
+assert ce_candidates_recovered_v6.max() < 50000
+
+assert all(
+    len(np.unique(row)) == TOP_K_V6
+    for row in ce_candidates_recovered_v6
+)
+
+targets_recovered_v6 = np.asarray(
+    gold[ix_v5]
+)
+
+candidate_recall_v6 = np.any(
+    ce_candidates_recovered_v6
+    == targets_recovered_v6[:, None],
+    axis=1
+)
+
+assert candidate_recall_v6[:3000].sum() == 2860
+assert candidate_recall_v6[3000:].sum() == 950
+
+print("\n=== Candidate recovery ===")
+print("Source variable:", candidate_name_v6)
+print("Candidate shape:", ce_candidates_recovered_v6.shape)
+print("Candidate alignment: PASS")
+
+# ============================================================
+# 4. 기존 CE 점수 100,000개 복구
+# ============================================================
+
+previous_logits_v6 = np.asarray(
+    ce_logits_v6,
+    dtype=np.float32
+).copy()
+
+assert previous_logits_v6.shape == (
+    N_TOTAL_V6, TOP_K_V6
+)
+
+ce_logits_v6 = np.full(
+    (N_TOTAL_V6, TOP_K_V6),
+    np.nan,
+    dtype=np.float32
+)
+
+for i in range(N_VAL_V6):
+
+    s = int(ce_master_offsets_v5[i])
+    e = int(ce_master_offsets_v5[i + 1])
+
+    ids = ce_master_ids_v5[s:e]
+    logits = ce_listwise_logits_v5[s:e]
+
+    lookup = {
+        int(pid): float(score)
+        for pid, score in zip(ids, logits)
+    }
+
+    candidates = ce_candidates_recovered_v6[
+        N_TRAIN_V6 + i
+    ]
+
+    assert all(
+        int(pid) in lookup
+        for pid in candidates
+    )
+
+    ce_logits_v6[N_TRAIN_V6 + i] = [
+        lookup[int(pid)]
+        for pid in candidates
+    ]
+
+assert np.isfinite(
+    ce_logits_v6[N_TRAIN_V6:]
+).all()
+
+assert np.isfinite(
+    previous_logits_v6[N_TRAIN_V6:]
+).all()
+
+assert np.allclose(
+    ce_logits_v6[N_TRAIN_V6:],
+    previous_logits_v6[N_TRAIN_V6:],
+    atol=1e-6,
+    rtol=0
+)
+
+validation_backup_v6 = (
+    ce_logits_v6[N_TRAIN_V6:].copy()
+)
+
+print("\n=== Existing CE score recovery ===")
+print("Reused validation pairs:", validation_backup_v6.size)
+print("Validation score integrity: PASS")
+
+# ============================================================
+# 5. 체크포인트 및 캐시 식별 정보
+# ============================================================
+
+def file_sha256_v6(path):
+
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+
+        while True:
+
+            block = f.read(8 * 1024 * 1024)
+
+            if not block:
+                break
+
+            h.update(block)
+
+    return h.hexdigest()
+
+
+def array_sha256_v6(arr):
+
+    arr = np.ascontiguousarray(arr)
+
+    return hashlib.sha256(
+        arr.tobytes()
+    ).hexdigest()
+
+
+def atomic_save_v6(path, arr):
+
+    path = Path(path)
+    tmp = path.with_suffix(".tmp")
+
+    with open(tmp, "wb") as f:
+        np.save(f, arr)
+
+    os.replace(tmp, path)
+
+
+product_hash_v6 = hashlib.sha256()
+
+for text in ce_products_original:
+
+    assert isinstance(text, str)
+
+    product_hash_v6.update(
+        text.encode("utf-8")
+    )
+    product_hash_v6.update(b"\x00")
+
+
+identity_v6 = {
+    "model": "CE_V3_03",
+    "checkpoint_sha256": file_sha256_v6(
+        CE_CHECKPOINT_V6
+    ),
+    "query_sha256": query_hash_v6.hexdigest(),
+    "product_sha256": product_hash_v6.hexdigest(),
+    "candidate_sha256": array_sha256_v6(
+        ce_candidates_recovered_v6
+    ),
+    "index_sha256": array_sha256_v6(ix_v5),
+    "validation_logits_sha256": array_sha256_v6(
+        validation_backup_v6
+    ),
+    "batch_size": BATCH_SIZE_V6,
+    "block_size": BLOCK_SIZE_V6,
+    "top_k": TOP_K_V6,
+    "train_queries": N_TRAIN_V6,
+    "validation_queries": N_VAL_V6
+}
+
+identity_path_v6 = V6_CE_OUT / "identity.json"
+
+if identity_path_v6.exists():
+
+    with open(identity_path_v6) as f:
+        saved_identity_v6 = json.load(f)
+
+    assert saved_identity_v6 == identity_v6, (
+        "Cache identity mismatch. "
+        "Do not reuse existing blocks."
+    )
+
+else:
+
+    with open(identity_path_v6, "w") as f:
+        json.dump(identity_v6, f, indent=2)
+
+print("Cache identity: PASS")
+
+# ============================================================
+# 6. 현재 CE 모델 추론 일치 여부 검사
+# ============================================================
+
+ce_model.eval()
+
+parity_ids_v6 = (
+    ce_candidates_recovered_v6[3000:3004]
+    .reshape(-1)
+)
+
+parity_queries_v6 = [
+    ce_query_texts_v6[i]
+    for i in range(3000, 3004)
+    for _ in range(TOP_K_V6)
+]
+
+parity_logits_v6 = ce_inference_v4(
+    parity_queries_v6,
+    parity_ids_v6,
+    batch_size=BATCH_SIZE_V6
+).reshape(-1)
+
+reference_logits_v6 = (
+    validation_backup_v6[:4].reshape(-1)
+)
+
+parity_mae_v6 = float(
+    np.mean(
+        np.abs(
+            parity_logits_v6
+            - reference_logits_v6
+        )
+    )
+)
+
+parity_max_v6 = float(
+    np.max(
+        np.abs(
+            parity_logits_v6
+            - reference_logits_v6
+        )
+    )
+)
+
+parity_corr_v6 = float(
+    np.corrcoef(
+        parity_logits_v6,
+        reference_logits_v6
+    )[0, 1]
+)
+
+print("\n=== CE inference parity ===")
+print("Compared pairs:", len(parity_ids_v6))
+print("MAE:", parity_mae_v6)
+print("Max error:", parity_max_v6)
+print("Correlation:", parity_corr_v6)
+
+assert parity_mae_v6 < 0.01
+assert parity_max_v6 < 0.1
+assert parity_corr_v6 > 0.999
+
+print("CE inference parity: PASS")
+
+# ============================================================
+# 7. 학습용 CE 점수 추가 추론
+# ============================================================
+
+computed_blocks_v6 = 0
+reused_blocks_v6 = 0
+
+inference_start_v6 = time.time()
+
+for s in tqdm(
+    range(0, N_TRAIN_V6, BLOCK_SIZE_V6),
+    desc="V6 training CE inference"
+):
+
+    e = min(
+        s + BLOCK_SIZE_V6,
+        N_TRAIN_V6
+    )
+
+    block_path = (
+        V6_CE_OUT
+        / f"ce_train_{s:04d}_{e:04d}.npy"
+    )
+
+    checksum_path = block_path.with_suffix(".sha256")
+
+    expected_shape = (
+        e - s,
+        TOP_K_V6
+    )
+
+    # 기존 블록이 있다면 재사용
+    if block_path.exists() and checksum_path.exists():
+
+        saved_checksum = (
+            checksum_path.read_text().strip()
+        )
+
+        assert file_sha256_v6(
+            block_path
+        ) == saved_checksum
+
+        block_logits = np.load(
+            block_path,
+            allow_pickle=False
+        )
+
+        assert block_logits.shape == expected_shape
+        assert np.isfinite(block_logits).all()
+
+        reused_blocks_v6 += 1
+
+    else:
+
+        block_ids = (
+            ce_candidates_recovered_v6[s:e]
+            .reshape(-1)
+        )
+
+        block_queries = [
+            ce_query_texts_v6[i]
+            for i in range(s, e)
+            for _ in range(TOP_K_V6)
+        ]
+
+        assert len(block_queries) == len(block_ids)
+
+        block_logits = ce_inference_v4(
+            block_queries,
+            block_ids,
+            batch_size=BATCH_SIZE_V6
+        )
+
+        block_logits = np.asarray(
+            block_logits,
+            dtype=np.float32
+        ).reshape(expected_shape)
+
+        assert np.isfinite(block_logits).all()
+
+        atomic_save_v6(
+            block_path,
+            block_logits
+        )
+
+        checksum_path.write_text(
+            file_sha256_v6(block_path)
+        )
+
+        computed_blocks_v6 += 1
+
+    ce_logits_v6[s:e] = block_logits
+
+# ============================================================
+# 8. 최종 결과 검증 및 저장
+# ============================================================
+
+assert ce_logits_v6.shape == (4000, 100)
+assert np.isfinite(ce_logits_v6).all()
+
+assert np.array_equal(
+    ce_logits_v6[N_TRAIN_V6:],
+    validation_backup_v6
+)
+
+atomic_save_v6(
+    V6_CE_OUT / "all_ce_logits.npy",
+    ce_logits_v6
+)
+
+atomic_save_v6(
+    V6_CE_OUT / "candidate_ids.npy",
+    ce_candidates_recovered_v6
+)
+
+atomic_save_v6(
+    V6_CE_OUT / "query_indices.npy",
+    ix_v5
+)
+
+# 저장된 파일 재검증
+saved_logits_v6 = np.load(
+    V6_CE_OUT / "all_ce_logits.npy",
+    allow_pickle=False
+)
+
+assert np.array_equal(
+    saved_logits_v6,
+    ce_logits_v6
+)
+
+inference_seconds_v6 = (
+    time.time() - inference_start_v6
+)
+
+total_seconds_v6 = (
+    time.time() - start_v6
+)
+
+# ============================================================
+# 9. 결과 요약
+# ============================================================
+
+summary_v6 = {
+    "model": "CE_V3_03",
+    "queries": N_TOTAL_V6,
+    "training_pairs": 300000,
+    "validation_pairs": 100000,
+    "total_pairs": 400000,
+    "computed_blocks": computed_blocks_v6,
+    "reused_blocks": reused_blocks_v6,
+    "training_logit_mean": float(
+        ce_logits_v6[:3000].mean()
+    ),
+    "training_logit_std": float(
+        ce_logits_v6[:3000].std()
+    ),
+    "validation_logit_mean": float(
+        ce_logits_v6[3000:].mean()
+    ),
+    "validation_logit_std": float(
+        ce_logits_v6[3000:].std()
+    ),
+    "inference_seconds": inference_seconds_v6,
+    "total_seconds": total_seconds_v6,
+    "status": "PASS"
+}
+
+with open(V6_CE_OUT / "summary.json", "w") as f:
+    json.dump(summary_v6, f, indent=2)
+
+print("\n=== V6 CE inference summary ===")
+
+for key, value in summary_v6.items():
+    print(f"{key}: {value}")
+
+print("\nCE logits shape:", ce_logits_v6.shape)
+print("Saved directory:", V6_CE_OUT)
+print("Candidate alignment: PASS")
+print("Existing validation score integrity: PASS")
+print("Finite values: PASS")
+print("Backup verification: PASS")
+print("V6 CE inference: DONE")
+
+
+
+
+# Original Untitled.ipynb cell 219
+import ast
+import json
+import zipfile
+import time
+import gc
+import numpy as np
+import torch
+import torch.nn as nn
+
+from pathlib import Path
+from tqdm.auto import tqdm
+from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+ROOT = Path("/home/ec2-user/SageMaker")
+OUT_E05 = ROOT / "DATA304_E05_submission"
+CE_OUT_E05 = OUT_E05 / "ce_batches"
+
+N_TEST = 19858
+CE_BATCH = 50
+
+assert torch.cuda.is_available()
+
+# ==========================================
+# 1. 기존 데이터 및 전처리 복구
+# ==========================================
+
+def ce_records(name):
+    with zipfile.ZipFile(ROOT / "project_release.zip") as z:
+        path = next(
+            k for k in z.namelist()
+            if Path(k).name == name
+        )
+        return json.loads(z.read(path))
+
+def ce_txt_original(x):
+    if isinstance(x, str):
+        return x
+    if isinstance(x, list):
+        return " ".join(map(ce_txt_original, x))
+    if isinstance(x, dict):
+        return " ".join(
+            map(ce_txt_original, x.values())
+        )
+    return ""
+
+# 기존 리뷰 전처리 함수 직접 복구
+old_nb = json.loads(
+    (ROOT / "첫번째 모델_e5없음.ipynb")
+    .read_text(encoding="utf-8")
+)
+
+found = False
+
+for cell in old_nb["cells"]:
+
+    if cell.get("cell_type") != "code":
+        continue
+
+    try:
+        tree = ast.parse("".join(cell["source"]))
+    except SyntaxError:
+        continue
+
+    for node in tree.body:
+
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "reviews_original"
+        ):
+            exec(
+                compile(
+                    ast.Module(
+                        body=[node],
+                        type_ignores=[]
+                    ),
+                    "review_recovery",
+                    "exec"
+                ),
+                globals()
+            )
+            found = True
+            break
+
+    if found:
+        break
+
+assert found, "Original review function missing"
+
+cat = ce_records("catalog.json")
+test_queries = ce_records("test_queries.json")
+
+ce_products_original = [
+    " ".join(
+        ce_txt_original(r.get(f))
+        for f in (
+            "title", "store",
+            "features", "description"
+        )
+    )
+    for r in cat
+]
+
+ce_test_texts = [
+    " ".join(reviews_original(row))
+    for row in test_queries
+]
+
+assert len(ce_products_original) == 50000
+assert len(ce_test_texts) == N_TEST
+
+print("Data recovery: PASS")
+
+# ==========================================
+# 2. CE_V3_03 모델 복구
+# ==========================================
+
+CE_BERT_PATH = (
+    ROOT / "DATA304_backup"
+    / "bert_hard_negative_v1"
+    / "BHN05_checkpoint"
+)
+
+CE_V3_OUT = ROOT / "DATA304_CE_HN_v3_private"
+
+paths = [
+    p for p in CE_V3_OUT.rglob("final_model.pt")
+    if p.parent.name == "CE_V3_03"
+]
+
+assert len(paths) == 1, (
+    "CE_V3_03 checkpoint lookup failed",
+    paths
+)
+
+CE_CHECKPOINT = paths[0]
+
+ce_tokenizer = AutoTokenizer.from_pretrained(
+    CE_BERT_PATH,
+    local_files_only=True,
+    trust_remote_code=False
+)
+
+ce_config = AutoConfig.from_pretrained(
+    CE_BERT_PATH,
+    local_files_only=True,
+    trust_remote_code=False
+)
+
+class RestoredCrossEncoder(nn.Module):
+
+    def __init__(self, config):
+        super().__init__()
+        self.enc = AutoModel.from_config(config)
+        self.head = nn.Linear(config.hidden_size, 1)
+
+    def forward(self, inputs):
+        hidden = self.enc(**inputs).last_hidden_state
+        return self.head(hidden[:, 0]).squeeze(-1)
+
+ce_state = torch.load(
+    CE_CHECKPOINT,
+    map_location="cpu",
+    weights_only=True
+)
+
+# 체크포인트 저장 형식 대응
+for key in ["model_state_dict", "state_dict", "model"]:
+    if key in ce_state and isinstance(ce_state[key], dict):
+        ce_state = ce_state[key]
+        break
+
+ce_model = RestoredCrossEncoder(ce_config)
+
+ce_model.load_state_dict(
+    ce_state,
+    strict=True
+)
+
+ce_model = ce_model.cuda().eval()
+
+del ce_state
+gc.collect()
+torch.cuda.empty_cache()
+
+print("CE_V3_03 model recovery: PASS")
+
+# ==========================================
+# 3. 기존 토큰화 및 추론 함수 복구
+# ==========================================
+
+def ce_pack_v4(query_texts, product_texts):
+
+    a = ce_tokenizer(
+        query_texts,
+        add_special_tokens=False,
+        truncation=True,
+        max_length=320
+    )["input_ids"]
+
+    b = ce_tokenizer(
+        product_texts,
+        add_special_tokens=False,
+        truncation=True,
+        max_length=189
+    )["input_ids"]
+
+    items = []
+
+    for x, y in zip(a, b):
+
+        ids = (
+            [ce_tokenizer.cls_token_id]
+            + x
+            + [ce_tokenizer.sep_token_id]
+            + y
+            + [ce_tokenizer.sep_token_id]
+        )
+
+        items.append({
+            "input_ids": ids,
+            "attention_mask": [1] * len(ids),
+            "token_type_ids":
+                [0] * (len(x) + 2)
+                + [1] * (len(y) + 1)
+        })
+
+    return ce_tokenizer.pad(
+        items,
+        padding=True,
+        pad_to_multiple_of=8,
+        return_tensors="pt"
+    ).to("cuda")
+
+
+@torch.inference_mode()
+def ce_inference_v4(
+    query_texts,
+    candidate_ids,
+    batch_size=16
+):
+
+    assert len(query_texts) == len(candidate_ids)
+
+    ce_model.eval()
+    outputs = []
+
+    for s in range(0, len(query_texts), batch_size):
+
+        e = min(s + batch_size, len(query_texts))
+
+        inputs = ce_pack_v4(
+            query_texts[s:e],
+            [
+                ce_products_original[int(i)]
+                for i in candidate_ids[s:e]
+            ]
+        )
+
+        with torch.autocast(
+            "cuda", dtype=torch.float16
+        ):
+            logits = ce_model(inputs)
+
+        outputs.append(
+            logits.float().cpu().numpy().reshape(-1)
+        )
+
+    result = np.concatenate(outputs)
+
+    assert np.isfinite(result).all()
+
+    return result
+
+print("CE inference function: READY")
+
+# ==========================================
+# 4. 저장된 후보 및 완료 배치 확인
+# ==========================================
+
+test_v4_ids = np.load(
+    OUT_E05 / "v4_hybrid_ids.npy"
+)
+
+test_v4_scores = np.load(
+    OUT_E05 / "v4_hybrid_scores.npy"
+)
+
+assert test_v4_ids.shape == (N_TEST, 200)
+
+completed = []
+pending = []
+
+for s in range(0, N_TEST, CE_BATCH):
+
+    e = min(s + CE_BATCH, N_TEST)
+    path = CE_OUT_E05 / f"ce_{s:05d}.npz"
+
+    valid = False
+
+    if path.exists():
+
+        try:
+            with np.load(path, allow_pickle=False) as d:
+
+                valid = (
+                    np.array_equal(
+                        d["ids"],
+                        test_v4_ids[s:e, :100]
+                    )
+                    and d["logits"].shape == (e-s, 100)
+                    and np.isfinite(d["logits"]).all()
+                )
+
+        except Exception:
+            valid = False
+
+    if valid:
+        completed.append(s)
+    else:
+        pending.append(s)
+
+print("Completed batches:", len(completed))
+print("Remaining batches:", len(pending))
+
+# ==========================================
+# 5. 어제 저장한 CE 점수와 직접 비교
+# ==========================================
+
+assert completed, "No reference CE batch"
+
+s = completed[0]
+n_check = 4
+
+with np.load(
+    CE_OUT_E05 / f"ce_{s:05d}.npz",
+    allow_pickle=False
+) as d:
+
+    check_ids = d["ids"][:n_check].copy()
+    reference = d["logits"][:n_check].copy()
+
+check_queries = [
+    ce_test_texts[i]
+    for i in range(s, s+n_check)
+    for _ in range(100)
+]
+
+check_logits = ce_inference_v4(
+    check_queries,
+    check_ids.reshape(-1),
+    batch_size=16
+).reshape(n_check, 100)
+
+error = np.abs(check_logits - reference)
+
+print("\n=== CE recovery parity ===")
+print("MAE:", float(error.mean()))
+print("Max error:", float(error.max()))
+
+assert error.mean() < 0.005
+assert error.max() < 0.05
+
+print("CE recovery parity: PASS")
+
+# ==========================================
+# 6. 남은 CE 배치만 실행
+# ==========================================
+
+start = time.time()
+
+for s in tqdm(
+    pending,
+    desc="Resuming CE Test"
+):
+
+    e = min(s + CE_BATCH, N_TEST)
+
+    ids = test_v4_ids[s:e, :100]
+
+    queries = [
+        ce_test_texts[i]
+        for i in range(s, e)
+        for _ in range(100)
+    ]
+
+    logits = ce_inference_v4(
+        queries,
+        ids.reshape(-1),
+        batch_size=16
+    ).reshape(e-s, 100)
+
+    assert np.isfinite(logits).all()
+
+    path = CE_OUT_E05 / f"ce_{s:05d}.npz"
+    tmp = path.with_suffix(".tmp.npz")
+
+    np.savez(
+        tmp,
+        ids=ids,
+        logits=logits
+    )
+
+    tmp.replace(path)
+
+# ==========================================
+# 7. 전체 CE 결과 통합 및 저장
+# ==========================================
+
+parts = []
+
+for s in range(0, N_TEST, CE_BATCH):
+
+    e = min(s + CE_BATCH, N_TEST)
+
+    with np.load(
+        CE_OUT_E05 / f"ce_{s:05d}.npz",
+        allow_pickle=False
+    ) as d:
+
+        assert np.array_equal(
+            d["ids"],
+            test_v4_ids[s:e, :100]
+        )
+
+        assert np.isfinite(d["logits"]).all()
+
+        parts.append(d["logits"])
+
+test_ce_logits = np.concatenate(parts)
+
+assert test_ce_logits.shape == (N_TEST, 100)
+
+tmp = OUT_E05 / "test_ce_logits.tmp.npy"
+
+np.save(tmp, test_ce_logits)
+tmp.replace(OUT_E05 / "test_ce_logits.npy")
+
+print("\n=== CE Test inference: DONE ===")
+print("Shape:", test_ce_logits.shape)
+print("Finite:", np.isfinite(test_ce_logits).all())
+print("Elapsed minutes:", (time.time()-start)/60)
+print("Saved:", OUT_E05 / "test_ce_logits.npy")
+
+
